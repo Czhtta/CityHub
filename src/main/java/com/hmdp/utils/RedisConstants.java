@@ -17,6 +17,8 @@ public class RedisConstants {
     public static final String SECKILL_STOCK_KEY = "seckill:stock:";
     /** 秒杀已下单用户集合（一人一单校验），key 后缀为 voucherId */
     public static final String SECKILL_ORDER_KEY = "seckill:order:";
+    /** 秒杀预占归属 Hash：userId -> orderId，key 后缀为 voucherId */
+    public static final String SECKILL_RESERVATION_KEY = "seckill:reservation:";
     public static final String BLOG_LIKED_KEY = "blog:liked:";
     public static final String FEED_KEY = "feed:";
     public static final String SHOP_GEO_KEY = "shop:geo:";

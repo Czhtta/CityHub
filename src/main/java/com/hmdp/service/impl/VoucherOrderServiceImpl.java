@@ -104,10 +104,10 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 voucherId.toString(), userId.toString(),String.valueOf(orderId)
         );
         //2.判断结果是否为0
-        int r = 0;
-        if (result != null) {
-            r = result.intValue();
+        if (result == null) {
+            throw new IllegalStateException("秒杀预占结果未知，停止发送订单消息");
         }
+        int r = result.intValue();
         if(r!=0){
             //2.1.不为0，代表没有购买资格
             if (r == 1) {
@@ -139,7 +139,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         } catch (Exception e) {
             // shortcut: 发送超时可能已到达 Broker，事务消息阶段需替换此处直接回补。
             log.error("发送 RocketMQ 落库消息失败，回滚 Redis 预扣，订单ID: {}", orderId, e);
-            rollbackPreDeduct(userId, voucherId);
+            rollbackPreDeduct(orderId, userId, voucherId);
             throw new RuntimeException("下单失败，请重试");
         }
         // 2.超时关单延迟消息：到期（1 分钟，delayLevel=5）由 OrderTimeoutListener 检查关单；
@@ -252,21 +252,28 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     /**
      * 回滚 Redis 预扣（库存 +1、移除一人一单标记），用于发落库消息失败时释放已占用的名额。
      * <p>
-     * 复用 {@code restore.lua} 的幂等分支：用户不在下单集合中时直接返回 -1，不会重复回补库存，
-     * 因此即便回滚与关单释放发生重叠也不会多加库存。回补后主动失效本地二级缓存，让名额立即可抢。
+     * 仅释放属于该订单的预占；已经释放则不重复回补，也不影响同一用户的新订单。
      * </p>
      */
-    private void rollbackPreDeduct(Long userId, Long voucherId) {
+    private void rollbackPreDeduct(Long orderId, Long userId, Long voucherId) {
         try {
-            stringRedisTemplate.execute(
-                    RESTORE_SCRIPT,
-                    Collections.emptyList(),
-                    userId.toString(), voucherId.toString());
-            seckillStockCache.invalidate(voucherId);
+            releaseReservation(orderId, userId, voucherId);
         } catch (Exception ex) {
             // 回滚本身也失败（如 Redis 抖动）：预扣将滞留，只能依赖告警与对账人工介入
-            log.error("Redis 预扣回滚失败，userId: {}, voucherId: {}，需人工核查", userId, voucherId, ex);
+            log.error("Redis 预扣回滚失败，orderId: {}, userId: {}, voucherId: {}，需人工核查", orderId, userId, voucherId, ex);
         }
+    }
+
+    private long releaseReservation(Long orderId, Long userId, Long voucherId) {
+        Long restored = stringRedisTemplate.execute(
+                RESTORE_SCRIPT,
+                Collections.emptyList(),
+                userId.toString(), voucherId.toString(), orderId.toString());
+        if (restored == null || restored < -1) {
+            throw new IllegalStateException("Redis 预占无法安全释放，orderId: " + orderId + ", result: " + restored);
+        }
+        seckillStockCache.invalidate(voucherId);
+        return restored;
     }
 
     /**
@@ -294,16 +301,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 .setSql("stock = stock + 1")
                 .eq("voucher_id", order.getVoucherId())
                 .update();
-        // 释放 Redis 预扣：Lua 原子执行【回补库存 + 移除下单用户记录（恢复一人一单资格）】。
-        // 相比原先 increment + sremove 两条非原子命令，Lua 保证两步要么都成功要么都不成功，
-        // 避免“回补一半崩溃”导致 Redis 库存与下单记录漂移。restore.lua 返回 -1 表示用户记录已不在
-        // （幂等命中，此前已释放），此时同样视为回补生效，不再重复加库存。
-        Long restored = stringRedisTemplate.execute(
-                RESTORE_SCRIPT,
-                Collections.emptyList(),
-                order.getUserId().toString(), order.getVoucherId().toString());
-        // 回补后主动失效本地二级缓存，让释放的库存立即可抢（无需等 1s TTL）
-        seckillStockCache.invalidate(order.getVoucherId());
+        long restored = releaseReservation(order.getId(), order.getUserId(), order.getVoucherId());
         log.info("订单超时关单成功并释放库存，orderId: {}, voucherId: {}, Redis 回补后库存: {}",
                 order.getId(), order.getVoucherId(), restored);
         return true;

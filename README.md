@@ -31,7 +31,7 @@
 
 ## 项目简介
 
-本仓库基于 [J53616/CityHub](https://github.com/J53616/CityHub) 的 `a236bda` 逐步改造，保留上游历史与 MIT 许可。当前已修复消费者的数据库事务、同订单消息幂等，并增加有效订单唯一约束；对账已改为只读差异观察。事务消息、请求终态和可靠 Redis 释放仍待实现。
+本仓库基于 [J53616/CityHub](https://github.com/J53616/CityHub) 的 `a236bda` 逐步改造，保留上游历史与 MIT 许可。当前已修复消费者的数据库事务、同订单消息幂等，并增加有效订单唯一约束；对账已改为只读差异观察，Redis 预占及释放已绑定订单号。事务消息、请求终态和可靠 Redis 释放仍待实现。
 
 CityHub 是一个类"大众点评"的本地生活服务平台，提供商家信息查询、优惠券秒杀、推广信息、用户互动（点赞 / 关注 / 签到 / 附近商户）等能力。
 
@@ -153,10 +153,14 @@ if (redis.call('sismember', orderKey, userId) == 1) then -- 一人一单
 end
 redis.call('incrby', stockKey, -1)                       -- 扣库存
 redis.call('sadd', orderKey, userId)                     -- 记录用户
+redis.call('hset', reservationKey, userId, orderId)      -- 保存当前预占归属
+return 0
 ```
 
-- **库存**：`seckill:stock:{voucherId}`（String）；**已购用户**：`seckill:order:{voucherId}`（Set）。
-- Lua 在 Redis 中原子执行"库存判断 + 一人一单 + 扣减 + 记录"，**无需分布式锁**。
+- **库存**：`seckill:stock:{voucherId}`（String）；**已购用户**：`seckill:order:{voucherId}`（Set）；**预占归属**：`seckill:reservation:{voucherId}`（Hash，`userId → orderId`）。
+- Lua 在 Redis 中原子执行"库存判断 + 一人一单 + 扣减 + 记录归属"，**无需分布式锁**。成功显式返回 `0`，Java 收到空结果时停止发消息。订单号按字符串比较，避免 Lua 大整数精度丢失。
+- 释放时核对当前订单号；重复释放不增加库存，旧订单不能释放同一用户的新预占。缺少归属、归属不匹配或库存异常时停止释放并报错，不猜测或重建库存。
+- **升级边界**：不能混跑新旧释放逻辑。升级前停止接单，用旧版处理完在途消息和未支付订单，再切换版本；保留已支付用户的旧 Set 标记。旧数据没有订单归属时，新版不会自动补写或释放，需离线核查；不要清空旧 Set 恢复资格。
 - 校验通过后发 RocketMQ 落库消息（**立即投递**，仅解耦削峰），立即返回订单号给前端，消费者异步落库。
 
 ### 2. 消息可靠性：幂等、丢失、最终一致
@@ -198,7 +202,7 @@ public Result seckillVoucher(@PathVariable("id") Long voucherId) { ... }
 
 1. `update tb_voucher_order set status=4 where id=? and status=1` —— 与支付回调互斥，只关未支付
 2. `update tb_seckill_voucher set stock=stock+1 where voucher_id=?` —— DB 库存回补
-3. Redis 回补：`INCR seckill:stock` + `SREM seckill:order` —— 释放一人一单资格
+3. Redis 回补：Lua 核对 `seckill:reservation` 中的订单号后，增加库存并删除用户标记和归属；无法确认归属则抛错，使当前 DB 关单事务回滚。DB 与 Redis 的跨存储提交故障仍待可靠释放阶段解决。
 
 定时扫描依赖 `tb_voucher_order(status, create_time)` 联合索引，避免全表扫描。
 
@@ -243,10 +247,17 @@ public Result seckillVoucher(@PathVariable("id") Long voucherId) { ... }
 
 > 说明：仓库不内置压测脚本与性能数据。若要量化"优化效果"，建议配合 JMeter 对本机秒杀接口做并发压测，对比 MySQL 直连与 Redis+Lua 两版的吞吐 / RT 数据。
 
-本轮回归使用 JDK 17。无需中间件的单元测试：
+本轮定向回归使用 JDK 21。无需中间件的单元测试：
 
 ```sh
-mvn -s maven-settings.xml -Dtest=SeckillVoucherListenerTest,VoucherOrderCreationTest,StockReconcileTaskTest test
+mvn -s maven-settings.xml -Dtest=SeckillVoucherListenerTest,VoucherOrderCreationTest,VoucherOrderReservationTest,StockReconcileTaskTest test
+```
+
+`SeckillReservationScriptTest` 直接运行生产 Lua，覆盖订单归属、重复释放、旧订单迟到释放、旧 Set 和库存异常。显式选择本机测试 Redis 端口后运行；仅创建和清理随机券号对应的三个 Key，不清库，也不连接应用配置中的 Redis。未设置端口时跳过。
+
+```sh
+CITYHUB_TEST_REDIS_PORT=16379 \
+mvn -s maven-settings.xml -Dtest=SeckillReservationScriptTest test
 ```
 
 `VoucherOrderPersistenceTest` 使用真实 Spring 事务代理和 MySQL，覆盖重复投递、故障回滚及并发扣减。设置 `CITYHUB_TEST_DB_URL` 与 `CITYHUB_TEST_DB_PASSWORD` 后显式运行；URL 仅接受本机端口上的 `cityhub_test_*` 数据库，测试会重建其中的订单和秒杀券表。未设置环境变量时该测试跳过，不连接应用配置中的数据库。
@@ -281,7 +292,7 @@ mvn -s maven-settings.xml -Dtest=VoucherOrderPersistenceTest test
 | UV 统计（HyperLogLog） | ⬜ 代码未实现 |
 | Caffeine 本地二级缓存（秒杀库存读路径） | ✅ 已实现（`SeckillStockCache` + `GET /voucher/seckill/stock/{id}`） |
 | RocketMQ 延迟消息关单（1 分钟）+ 定时扫描兜底 | ✅ 已实现（`OrderTimeoutListener` + `OrderTimeoutTask`） |
-| Redis 预扣回滚（发消息失败 / 关单释放） | ✅ 已实现（`restore.lua`，幂等回补） |
+| Redis 预扣回滚（发消息失败 / 关单释放） | ✅ 已绑定订单归属并防重复释放；发送不确定性和跨存储恢复仍待实现 |
 
 ---
 

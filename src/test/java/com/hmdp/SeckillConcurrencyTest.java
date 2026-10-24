@@ -160,6 +160,11 @@ class SeckillConcurrencyTest {
                     .size(RedisConstants.SECKILL_ORDER_KEY + voucherId);
             Assert.isTrue(orderSetSize != null && orderSetSize == STOCK,
                     String.format("❌ Redis 下单集合大小 %s，预期 %d", orderSetSize, STOCK));
+            for (VoucherOrder order : voucherOrderService.query().eq("voucher_id", voucherId).list()) {
+                Object owner = stringRedisTemplate.opsForHash().get(
+                        RedisConstants.SECKILL_RESERVATION_KEY + voucherId, order.getUserId().toString());
+                Assert.isTrue(order.getId().toString().equals(owner), "Redis 预占归属与数据库订单不一致");
+            }
 
             log.info("✅ 压测通过：并发 {} 抢 {} 库存，恰好成交 {} 笔，无超卖、无重复下单",
                     tokens.size(), STOCK, successCount);
@@ -388,6 +393,7 @@ class SeckillConcurrencyTest {
             voucherService.removeById(voucherId);
             stringRedisTemplate.delete(RedisConstants.SECKILL_STOCK_KEY + voucherId);
             stringRedisTemplate.delete(RedisConstants.SECKILL_ORDER_KEY + voucherId);
+            stringRedisTemplate.delete(RedisConstants.SECKILL_RESERVATION_KEY + voucherId);
             log.info("压测数据已清理：voucherId: {}，删除订单 {} 条", voucherId, removed);
         } catch (Exception e) {
             log.error("清理压测数据失败，请手动检查 voucherId: {}", voucherId, e);
