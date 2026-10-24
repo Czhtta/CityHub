@@ -14,11 +14,14 @@ import com.hmdp.utils.RedisIdWorker;
 import com.hmdp.utils.SeckillStockCache;
 import com.hmdp.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.rocketmq.client.producer.LocalTransactionState;
+import org.apache.rocketmq.client.producer.TransactionSendResult;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
+import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.transaction.annotation.Transactional;
 
 import jakarta.annotation.Resource;
@@ -93,66 +96,78 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
      */
     @Override
     public Result seckillVoucher(Long voucherId) {
-        //获取用户id
+        if (voucherId == null || voucherId <= 0) {
+            throw new IllegalArgumentException("优惠券 ID 必须为正数");
+        }
         Long userId = UserHolder.getUser().getId();
-        //获取订单id
         long orderId = redisIdWorker.nextId("order");
-        //1.执行lua脚本
-        Long result = stringRedisTemplate.execute(
-                SECKILL_SCRIPT,
-                Collections.emptyList(),
-                voucherId.toString(), userId.toString(),String.valueOf(orderId)
-        );
-        //2.判断结果是否为0
-        if (result == null) {
-            throw new IllegalStateException("秒杀预占结果未知，停止发送订单消息");
-        }
-        int r = result.intValue();
-        if(r!=0){
-            //2.1.不为0，代表没有购买资格
-            if (r == 1) {
-                return Result.fail("库存不足");
-            }
-            if (r == -1) {
-                // 库存 key 不存在：秒杀券不存在或 Redis 库存未初始化（见 VoucherServiceImpl#addSeckillVoucher）
-                return Result.fail("秒杀已结束或不存在");
-            }
-            return Result.fail("不能重复下单");
-        }
-        // 2.0 预扣成功，主动失效本地二级缓存，让秒杀页剩余库存立即可见（无需等 1s TTL）
-        seckillStockCache.invalidate(voucherId);
-        // 2.1 脱离请求线程，发消息给 RocketMQ
-        VoucherOrder order = new VoucherOrder();
-        order.setId(orderId);
-        order.setUserId(userId);
-        order.setVoucherId(voucherId);
-        // 你可以用 JSON，也可以用序列化
-        // 增加消息发送的异常处理
-        //放入mq
-        String jsonStr = JSONUtil.toJsonStr(order);
-        // 1.落库消息（delayLevel=0，立即投递）：异步只是把 DB 写从请求线程剥离以削峰，
-        //   不能延迟落库——否则用户秒付时 DB 尚无订单，payCallback 会查不到订单（原 RabbitMQ 版 10s 延时是历史遗留）
+        VoucherOrder order = new VoucherOrder().setId(orderId).setUserId(userId).setVoucherId(voucherId);
+        TransactionSendResult sent;
         try {
-            rocketMQTemplate.syncSend(ORDER_TOPIC,
-                    org.springframework.messaging.support.MessageBuilder.withPayload(jsonStr).build(),
-                    3000, 0);
+            // Broker 先保存半消息，再由本地事务回调执行 Lua 预占。
+            sent = rocketMQTemplate.sendMessageInTransaction(ORDER_TOPIC,
+                    MessageBuilder.withPayload(JSONUtil.toJsonStr(order)).build(), null);
         } catch (Exception e) {
-            // shortcut: 发送超时可能已到达 Broker，事务消息阶段需替换此处直接回补。
-            log.error("发送 RocketMQ 落库消息失败，回滚 Redis 预扣，订单ID: {}", orderId, e);
-            rollbackPreDeduct(orderId, userId, voucherId);
-            throw new RuntimeException("下单失败，请重试");
+            log.warn("事务消息发送结果待确认，保留预占供 Broker 回查，orderId: {}", orderId, e);
+            return pendingOrder(orderId);
+        }
+        if (sent == null || sent.getLocalTransactionState() == null
+                || sent.getLocalTransactionState() == LocalTransactionState.UNKNOW) {
+            return pendingOrder(orderId);
+        }
+        if (sent.getLocalTransactionState() == LocalTransactionState.ROLLBACK_MESSAGE) {
+            try {
+                long result = reserveVoucher(orderId, userId, voucherId, true);
+                if (result == 1) {
+                    return Result.fail("库存不足");
+                }
+                if (result == -1) {
+                    return Result.fail("秒杀已结束或不存在");
+                }
+                if (result == 2) {
+                    return Result.fail("不能重复下单");
+                }
+                if (result == -2) {
+                    return Result.fail("预占已终止，请重试");
+                }
+            } catch (Exception e) {
+                log.warn("事务回滚结果待确认，orderId: {}", orderId, e);
+            }
+            return pendingOrder(orderId);
         }
         // 2.超时关单延迟消息：到期（1 分钟，delayLevel=5）由 OrderTimeoutListener 检查关单；
         //   发送失败不阻塞下单，由 OrderTimeoutTask 定时扫描兜底关闭
         try {
             rocketMQTemplate.syncSend(CLOSE_ORDER_TOPIC,
-                    org.springframework.messaging.support.MessageBuilder.withPayload(String.valueOf(orderId)).build(),
+                    MessageBuilder.withPayload(String.valueOf(orderId)).build(),
                     3000, CLOSE_DELAY_LEVEL);
         } catch (Exception e) {
             log.warn("发送超时关单延迟消息失败，订单ID: {}，将由定时扫描兜底关闭", orderId, e);
         }
         // 3. 返回订单号给前端（实际下单异步处理）
         return Result.ok(orderId);
+    }
+
+    private Result pendingOrder(long orderId) {
+        // shortcut: 请求终态查询尚未实现，先保留原订单号，未知结果不能提示确定失败。
+        return new Result(false, "下单结果待确认，请保留订单号，勿重复提交", orderId, null);
+    }
+
+    @Override
+    public long reserveVoucher(Long orderId, Long userId, Long voucherId, boolean checkOnly) {
+        if (orderId == null || orderId <= 0 || userId == null || userId <= 0
+                || voucherId == null || voucherId <= 0) {
+            throw new IllegalArgumentException("订单、用户和优惠券 ID 必须为正数");
+        }
+        Long result = stringRedisTemplate.execute(SECKILL_SCRIPT, Collections.emptyList(),
+                voucherId.toString(), userId.toString(), orderId.toString(), checkOnly ? "check" : "reserve");
+        if (result == null || result < -2 || result > 2) {
+            throw new IllegalStateException("秒杀预占结果未知，orderId: " + orderId + ", result: " + result);
+        }
+        if (result == 0) {
+            seckillStockCache.invalidate(voucherId);
+        }
+        return result;
     }
 
     @Override
@@ -247,21 +262,6 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Transactional
     public boolean closeTimeoutOrder(VoucherOrder order) {
         return doCloseTimeoutOrder(order);
-    }
-
-    /**
-     * 回滚 Redis 预扣（库存 +1、移除一人一单标记），用于发落库消息失败时释放已占用的名额。
-     * <p>
-     * 仅释放属于该订单的预占；已经释放则不重复回补，也不影响同一用户的新订单。
-     * </p>
-     */
-    private void rollbackPreDeduct(Long orderId, Long userId, Long voucherId) {
-        try {
-            releaseReservation(orderId, userId, voucherId);
-        } catch (Exception ex) {
-            // 回滚本身也失败（如 Redis 抖动）：预扣将滞留，只能依赖告警与对账人工介入
-            log.error("Redis 预扣回滚失败，orderId: {}, userId: {}, voucherId: {}，需人工核查", orderId, userId, voucherId, ex);
-        }
     }
 
     private long releaseReservation(Long orderId, Long userId, Long voucherId) {

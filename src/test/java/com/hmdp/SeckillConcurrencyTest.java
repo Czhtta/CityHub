@@ -22,6 +22,8 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.Cursor;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -394,6 +396,17 @@ class SeckillConcurrencyTest {
             stringRedisTemplate.delete(RedisConstants.SECKILL_STOCK_KEY + voucherId);
             stringRedisTemplate.delete(RedisConstants.SECKILL_ORDER_KEY + voucherId);
             stringRedisTemplate.delete(RedisConstants.SECKILL_RESERVATION_KEY + voucherId);
+            // 包括被拒绝、未生成 DB 订单的请求；只删除本次临时券的事务记录。
+            try (Cursor<String> cursor = stringRedisTemplate.scan(ScanOptions.scanOptions()
+                    .match(RedisConstants.SECKILL_TRANSACTION_KEY + "*").count(200).build())) {
+                while (cursor.hasNext()) {
+                    String key = cursor.next();
+                    String decision = stringRedisTemplate.opsForValue().get(key);
+                    if (decision != null && decision.startsWith(voucherId + ":")) {
+                        stringRedisTemplate.delete(key);
+                    }
+                }
+            }
             log.info("压测数据已清理：voucherId: {}，删除订单 {} 条", voucherId, removed);
         } catch (Exception e) {
             log.error("清理压测数据失败，请手动检查 voucherId: {}", voucherId, e);

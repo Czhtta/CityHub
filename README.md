@@ -31,7 +31,7 @@
 
 ## 项目简介
 
-本仓库基于 [J53616/CityHub](https://github.com/J53616/CityHub) 的 `a236bda` 逐步改造，保留上游历史与 MIT 许可。当前已修复消费者的数据库事务、同订单消息幂等，并增加有效订单唯一约束；对账已改为只读差异观察，Redis 预占及释放已绑定订单号。事务消息、请求终态和可靠 Redis 释放仍待实现。
+本仓库基于 [J53616/CityHub](https://github.com/J53616/CityHub) 的 `a236bda` 逐步改造，保留上游历史与 MIT 许可。当前已修复消费者的数据库事务、同订单消息幂等，并增加有效订单唯一约束；对账已改为只读差异观察，Redis 预占及释放已绑定订单号，创建消息通过 RocketMQ 事务消息与 Redis 预占结果回查协调。持久化请求终态和可靠 Redis 释放仍待实现。
 
 CityHub 是一个类"大众点评"的本地生活服务平台，提供商家信息查询、优惠券秒杀、推广信息、用户互动（点赞 / 关注 / 签到 / 附近商户）等能力。
 
@@ -75,7 +75,7 @@ CityHub 是一个类"大众点评"的本地生活服务平台，提供商家信�
 | 亮点 | 方案 | 代码位置 |
 |---|---|---|
 | 不超卖 + 一人一单 | Redis + Lua 原子脚本 | `seckill.lua` |
-| 下单异步削峰 | RocketMQ 异步消息解耦落库（立即投递） | `VoucherOrderServiceImpl`、`SeckillVoucherListener` |
+| 下单异步削峰 | RocketMQ 事务消息，确认预占后异步落库 | `VoucherOrderServiceImpl`、`SeckillTransactionListener`、`SeckillVoucherListener` |
 | 缓存击穿 | 逻辑过期 + 互斥锁 + 线程池异步重建 | `CacheClient#queryWithLogicalExpire` |
 | 缓存穿透 | 缓存空值 + 短 TTL | `CacheClient#queryWithPassThrough` |
 | 接口限流 | 滑动窗口（注解 + AOP + Lua），支持全局 / IP / 用户维度 | `RateLimitAspect`、`rateLimit.lua` |
@@ -107,6 +107,8 @@ CityHub 是一个类"大众点评"的本地生活服务平台，提供商家信�
 3. 新建空库可执行 `src/main/resources/db/hmdp.sql`。已有数据库只执行 `src/main/resources/db/migrations/V1__active_order_uniqueness.sql`，先检查重复有效订单；不要用含 `DROP TABLE` 的初始化脚本升级旧库。迁移发现重复有效订单会失败，需人工核查，不自动删除历史记录。
 4. 修改 `src/main/resources/application.yaml` 中的数据库 / Redis / RocketMQ 连接信息。
 5. 运行 `com.hmdp.HmDianPingApplication`，访问 `http://localhost:8081`。
+
+启用 Topic 消息类型校验的 RocketMQ 5.x Broker 需将 `seckill-order-topic` 配置为 `TRANSACTION`，例如使用 `mqadmin updateTopic -n 127.0.0.1:9876 -c <集群名> -t seckill-order-topic -a +message.type=TRANSACTION`。生产者组 `seckill-order-producer` 的所有实例必须使用同一套回查逻辑、共享 Redis；升级前按下文要求排空旧版请求和消息。
 
 ---
 
@@ -141,7 +143,7 @@ src/main/java/com/hmdp/
 
 ### 1. 秒杀：Redis + Lua 原子扣减 + RocketMQ 异步落库
 
-秒杀链路拆成"判断资格（Redis）→ 异步落库（MQ）"两步，核心逻辑：
+秒杀链路为“发送半消息 → 本地事务 Lua 判断资格并记录结果 → 提交消息 → 消费者异步落库”。下例只展示首次成功预占的核心写入；完整脚本还包含历史结果读取、拒绝记录和回查封口：
 
 ```lua
 -- seckill.lua：原子执行，天然避免并发竞态
@@ -154,14 +156,15 @@ end
 redis.call('incrby', stockKey, -1)                       -- 扣库存
 redis.call('sadd', orderKey, userId)                     -- 记录用户
 redis.call('hset', reservationKey, userId, orderId)      -- 保存当前预占归属
+redis.call('set', transactionKey, voucherId .. ':' .. userId .. ':0') -- 保留事务结果
 return 0
 ```
 
-- **库存**：`seckill:stock:{voucherId}`（String）；**已购用户**：`seckill:order:{voucherId}`（Set）；**预占归属**：`seckill:reservation:{voucherId}`（Hash，`userId → orderId`）。
-- Lua 在 Redis 中原子执行"库存判断 + 一人一单 + 扣减 + 记录归属"，**无需分布式锁**。成功显式返回 `0`，Java 收到空结果时停止发消息。订单号按字符串比较，避免 Lua 大整数精度丢失。
+- **库存**：`seckill:stock:{voucherId}`（String）；**已购用户**：`seckill:order:{voucherId}`（Set）；**预占归属**：`seckill:reservation:{voucherId}`（Hash，`userId → orderId`）；**事务结果**：`seckill:transaction:{orderId}`（String，`voucherId:userId:result`）。
+- Lua 原子执行资格校验、扣减、记录归属和事务结果，**无需分布式锁**。同订单重复执行只返回历史结果，不重新扣减；订单号按字符串比较，避免 Lua 大整数精度丢失。空结果或 Redis 异常返回事务 `UNKNOWN`，等待 Broker 回查。
 - 释放时核对当前订单号；重复释放不增加库存，旧订单不能释放同一用户的新预占。缺少归属、归属不匹配或库存异常时停止释放并报错，不猜测或重建库存。
 - **升级边界**：不能混跑新旧释放逻辑。升级前停止接单，用旧版处理完在途消息和未支付订单，再切换版本；保留已支付用户的旧 Set 标记。旧数据没有订单归属时，新版不会自动补写或释放，需离线核查；不要清空旧 Set 恢复资格。
-- 校验通过后发 RocketMQ 落库消息（**立即投递**，仅解耦削峰），立即返回订单号给前端，消费者异步落库。
+- 预占确认后提交 RocketMQ 创建消息，不设置投递延迟，返回订单号；消费者异步落库。发送异常或事务结果未知时，不直接释放库存，接口返回 `success=false`、`data=原订单号` 和“结果待确认，勿重复提交”。这不是确定拒绝，客户端需保留订单号；请求终态查询接口仍待实现。
 
 ### 2. 消息可靠性：幂等、丢失、最终一致
 
@@ -169,8 +172,10 @@ return 0
 - **幂等**：消费者在事务回滚后处理唯一键冲突，仅已有订单 ID、用户和优惠券均一致时跳过。其他冲突和库存失败继续抛出，留给 MQ 重试；持久化拒绝终态与 Redis 释放尚待下一阶段实现。
 - **旧数据边界**：新事务不会修复历史“已插订单但未扣库存”的数据；升级已有数据库前需要核查这类记录。
 - **有效订单防重**：数据库唯一键约束同一用户、同一券只能有一张未取消订单。状态 `4` 的订单释放资格，允许保留多次取消记录；其他现有状态（含已核销、退款中、已退款）继续占用资格，退款后重买规则尚未实现。
-- **恢复边界**：发送超时仍可能触发错误的 Redis 回补；对账仅观察差异，尚不能恢复丢失的请求。事务消息、持久化终态和可靠释放将在后续阶段实现。
-- **落库不延迟（关键取舍）**：落库消息 `delayLevel=0` 立即投递，订单尽快落库可见——否则用户秒付时 DB 尚无订单，支付回调会查不到订单。真正需要"延迟"的只有超时关单（见 §5，`delayLevel=5`）。原 RabbitMQ 版的 10s 延时落库为历史遗留，RocketMQ 版已去掉。
+- **事务回查**：只读取订单对应的 Redis 预占结果，不以业务订单尚未落库判失败。结果 `0` 提交，`1` 库存不足、`2` 重复购买、`-1` 券未初始化均回滚；尚无结果时通过同一 Lua 原子写入 `-2` 终止标记再回滚，阻止迟到的执行继续扣库存。Redis 异常或结果损坏返回 `UNKNOWN`。
+- **结果保留**：关单释放只清理当前预占，保留事务结果；取消后重买也不改变旧订单的回查结论。结果暂不设 TTL，会持续占用 Redis 内存；在请求终态、Broker 保留窗口和安全清理方案完成前，不可删除或淘汰这些键。
+- **恢复边界**：Redis 数据丢失、键淘汰、Broker 回查次数或保留期耗尽仍可能留下差异；仅靠事务消息不能形成完整故障恢复。持久化请求终态、查询接口和 DB 释放待办将在后续阶段实现，对账仍只观察差异。
+- **落库不延迟**：创建消息在事务提交后可被消费，但异步落库仍有短暂窗口，秒付时 DB 可能尚无订单。只有超时关单使用延迟级别 `5`（见 §5）。请求结果未知、后来经回查提交的订单可能没有关单延迟消息，依靠现有 DB 超时扫描兜底。
 
 ### 3. 缓存：穿透 / 击穿 / 雪崩
 
@@ -250,14 +255,23 @@ public Result seckillVoucher(@PathVariable("id") Long voucherId) { ... }
 本轮定向回归使用 JDK 21。无需中间件的单元测试：
 
 ```sh
-mvn -s maven-settings.xml -Dtest=SeckillVoucherListenerTest,VoucherOrderCreationTest,VoucherOrderReservationTest,StockReconcileTaskTest test
+mvn -s maven-settings.xml -Dtest=SeckillVoucherListenerTest,SeckillTransactionListenerTest,VoucherOrderCreationTest,VoucherOrderReservationTest,StockReconcileTaskTest test
 ```
 
-`SeckillReservationScriptTest` 直接运行生产 Lua，覆盖订单归属、重复释放、旧订单迟到释放、旧 Set 和库存异常。显式选择本机测试 Redis 端口后运行；仅创建和清理随机券号对应的三个 Key，不清库，也不连接应用配置中的 Redis。未设置端口时跳过。
+`SeckillReservationScriptTest` 直接运行生产 Lua，覆盖订单归属、重复释放、迟到释放、回查封口、取消重买后的历史回查和 Lua 成功后响应丢失。显式选择本机测试 Redis 端口后运行；仅创建和清理随机券号、订单号的 Key，不清库，也不连接应用配置中的 Redis。未设置端口时跳过。
 
 ```sh
 CITYHUB_TEST_REDIS_PORT=16379 \
 mvn -s maven-settings.xml -Dtest=SeckillReservationScriptTest test
+```
+
+`SeckillTransactionMessageTest` 使用真实 Redis 和 RocketMQ，验证 Spring 事务监听器注册、正常提交、预占响应丢失后的 Broker 回查，以及未执行预占的封口回滚。测试允许消息重复投递，并检查预占库存不重复扣减。只接受显式本机端口，不读取应用 YAML，也不连接 MySQL；未设置环境变量时跳过。
+
+仅在独立临时 Broker 上运行：需允许创建 Topic 和订阅组，并设置 `transactionTimeOut=1000`、`transactionCheckInterval=1000`、`transactionCheckMax=20`，使故障回查在测试等待窗口内完成。测试创建唯一的事务 Topic 和客户端组，结束后清理 Redis 测试键并关闭客户端；MQ 元数据随临时 Broker 一起清理。
+
+```sh
+CITYHUB_TEST_REDIS_PORT=16379 CITYHUB_TEST_MQ_NAMESERVER=127.0.0.1:19876 \
+mvn -s maven-settings.xml -Dtest=SeckillTransactionMessageTest test
 ```
 
 `VoucherOrderPersistenceTest` 使用真实 Spring 事务代理和 MySQL，覆盖重复投递、故障回滚及并发扣减。设置 `CITYHUB_TEST_DB_URL` 与 `CITYHUB_TEST_DB_PASSWORD` 后显式运行；URL 仅接受本机端口上的 `cityhub_test_*` 数据库，测试会重建其中的订单和秒杀券表。未设置环境变量时该测试跳过，不连接应用配置中的数据库。
@@ -277,7 +291,7 @@ mvn -s maven-settings.xml -Dtest=VoucherOrderPersistenceTest test
 | 设计 | 状态 |
 |---|---|
 | Redis + Lua 秒杀（不超卖 / 一人一单） | ✅ 已实现（`seckill.lua` + `VoucherOrderServiceImpl`） |
-| RocketMQ 异步下单（异步落库削峰） | ✅ 已实现（`RocketMQTemplate` + `SeckillVoucherListener`） |
+| RocketMQ 事务消息 + Redis 预占回查 | ✅ 已实现（`SeckillTransactionListener` + `seckill.lua`），消费者继续保持事务与幂等 |
 | 全局唯一 ID | ✅ 已实现（`RedisIdWorker`） |
 | 逻辑过期缓存（防击穿） | ✅ 已实现（`CacheClient#queryWithLogicalExpire`） |
 | 缓存空值（防穿透） | ✅ 已实现（`CacheClient#queryWithPassThrough`） |
@@ -292,15 +306,15 @@ mvn -s maven-settings.xml -Dtest=VoucherOrderPersistenceTest test
 | UV 统计（HyperLogLog） | ⬜ 代码未实现 |
 | Caffeine 本地二级缓存（秒杀库存读路径） | ✅ 已实现（`SeckillStockCache` + `GET /voucher/seckill/stock/{id}`） |
 | RocketMQ 延迟消息关单（1 分钟）+ 定时扫描兜底 | ✅ 已实现（`OrderTimeoutListener` + `OrderTimeoutTask`） |
-| Redis 预扣回滚（发消息失败 / 关单释放） | ✅ 已绑定订单归属并防重复释放；发送不确定性和跨存储恢复仍待实现 |
+| Redis 预占释放 | ✅ 关单释放已绑定订单归属并防重复释放；发送结果未知不直接回补，跨存储可靠释放仍待实现 |
 
 ---
 
 ## 后续计划
 
-后续阶段将处理发送结果不确定、进程崩溃和跨存储释放。这些故障在单实例下也可能出现，当前尚未形成完整恢复链路：
+事务消息已覆盖发送不确定时的预占回查，以下故障恢复仍未形成完整链路：
 
-- **RocketMQ 事务消息与请求终态**：关联预占结果与创建消息，保留原订单 ID 和可恢复处理结果。事务回查不等于消费者事务，也不能消除 Redis 持久化的数据丢失边界。
+- **持久化请求终态与查询**：区分处理中、创建成功、明确拒绝，为保留的订单号提供查询；数据库库存不足或有效订单冲突应形成持久化拒绝及释放待办。明确 Broker 回查窗口后再设计 Redis 事务结果清理，避免无限增长。
 - **可靠 Redis 释放**：数据库关单或拒绝时同事务记录释放待办，后台按订单 ID 幂等执行，避免旧订单释放误伤新预占。
 - **支付渠道对接**：支付回调目前为模拟接口，未接真实支付宝 / 微信的验签、退款等能力。
 - **秒杀活动时间校验**：`tb_seckill_voucher` 已有 `begin_time` / `end_time`，但下单链路的 `seckill.lua` 只判断库存与一人一单，未校验活动是否开始 / 结束。生产需在 Lua 中增加时间判断，或由定时任务在开始时报时预热、结束时清理 Key。
