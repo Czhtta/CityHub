@@ -17,6 +17,8 @@ public interface IVoucherOrderService extends IService<VoucherOrder> {
 
     Result seckillVoucher(Long voucherId);
 
+    Result queryOrderResult(Long orderId);
+
     /** 执行预占或回查并封口未执行的请求；结果与订单、用户、券绑定。 */
     long reserveVoucher(Long orderId, Long userId, Long voucherId, boolean checkOnly);
 

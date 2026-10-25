@@ -79,6 +79,7 @@ class SeckillTransactionMessageTest {
         VoucherOrderServiceImpl realOrders = new VoucherOrderServiceImpl();
         ReflectionTestUtils.setField(realOrders, "stringRedisTemplate", redis);
         ReflectionTestUtils.setField(realOrders, "seckillStockCache", mock(SeckillStockCache.class));
+        ReflectionTestUtils.setField(realOrders, "requestService", mock(com.hmdp.service.impl.OrderRequestService.class));
         IVoucherOrderService orders = mock(IVoucherOrderService.class);
         when(orders.reserveVoucher(anyLong(), anyLong(), anyLong(), anyBoolean())).thenAnswer(invocation -> {
             Long orderId = invocation.getArgument(0);

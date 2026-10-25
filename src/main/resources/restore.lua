@@ -13,6 +13,15 @@ local stockKey='seckill:stock:' .. voucherId
 local orderKey='seckill:order:' .. voucherId
 local reservationKey='seckill:reservation:' .. voucherId
 
+-- 保留释放凭据：响应丢失后，即使用户已重买，旧待办仍能确认完成。
+local releasedKey = 'seckill:released:' .. orderId
+local identity = voucherId .. ':' .. userId
+local released = redis.call('get', releasedKey)
+if released then
+    if released == identity then return -1 end
+    return -2
+end
+
 -- 3.脚本业务（关单库存回滚，原子执行）
 local reservedOrderId = redis.call('hget', reservationKey, userId)
 local hasUser = redis.call('sismember', orderKey, userId)
@@ -31,4 +40,5 @@ end
 local stock=redis.call('incrby',stockKey,1)
 redis.call('srem',orderKey,userId)
 redis.call('hdel',reservationKey,userId)
+redis.call('set',releasedKey,identity)
 return stock

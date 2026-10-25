@@ -4,6 +4,9 @@ import com.baomidou.mybatisplus.extension.conditions.update.UpdateChainWrapper;
 import com.hmdp.dto.UserDTO;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.SeckillVoucher;
+import com.hmdp.entity.OrderRequest;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import java.time.LocalDateTime;
 import com.hmdp.entity.VoucherOrder;
 import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.utils.RedisIdWorker;
@@ -49,7 +52,7 @@ class VoucherOrderReservationTest {
     @Mock private SeckillStockCache stockCache;
     @Mock private ISeckillVoucherService stockService;
     @Mock private UpdateChainWrapper<VoucherOrder> orderUpdate;
-    @Mock private UpdateChainWrapper<SeckillVoucher> stockUpdate;
+    @Mock private OrderRequestService requests;
 
     private VoucherOrderServiceImpl orders;
 
@@ -57,6 +60,7 @@ class VoucherOrderReservationTest {
     void setUp() {
         orders = spy(new VoucherOrderServiceImpl());
         ReflectionTestUtils.setField(orders, "stringRedisTemplate", redis);
+        ReflectionTestUtils.setField(orders, "requestService", requests);
         ReflectionTestUtils.setField(orders, "rocketMQTemplate", mq);
         ReflectionTestUtils.setField(orders, "redisIdWorker", ids);
         ReflectionTestUtils.setField(orders, "seckillStockCache", stockCache);
@@ -111,7 +115,8 @@ class VoucherOrderReservationTest {
         Result response = orders.seckillVoucher(3L);
 
         assertFalse(response.getSuccess());
-        assertNull(response.getData());
+        assertEquals(1L, response.getData());
+        verify(requests).rejectBeforeReservation(1L, 2L, 3L, result);
         assertEquals(result == 1 ? "库存不足" : result == -1 ? "秒杀已结束或不存在"
                 : result == 2 ? "不能重复下单" : "预占已终止，请重试", response.getErrorMsg());
         verifyNoInteractions(stockCache);
@@ -166,26 +171,39 @@ class VoucherOrderReservationTest {
         verifyNoInteractions(mq, redis, ids, stockCache);
     }
 
-    @ParameterizedTest
-    @ValueSource(longs = {1L, -1L})
-    void closeReleasesTheGivenOrderAndAcceptsAnAlreadyReleasedReservation(Long result) {
-        prepareClose(result);
-
+    @Test
+    void closePersistsReleaseWithoutCallingRedis() {
+        prepareClose();
+        when(stockService.update(any(UpdateWrapper.class))).thenReturn(true);
         assertTrue(orders.closeTimeoutOrder(order()));
-
-        verify(redis).execute(any(RedisScript.class), eq(Collections.emptyList()), eq("2"), eq("3"), eq("1"));
-        verify(stockCache).invalidate(3L);
+        verify(requests).finish(1L, "CREATED", null, true);
+        verifyNoInteractions(redis, stockCache);
     }
 
-    @ParameterizedTest
-    @NullSource
-    @ValueSource(longs = {-2L, -3L})
-    void closeDoesNotReportSuccessWhenReservationReleaseIsUnsafe(Long result) {
-        prepareClose(result);
-
+    @Test
+    void failedDatabaseRestorationCannotCommitClose() {
+        prepareClose();
         assertThrows(IllegalStateException.class, () -> orders.closeTimeoutOrder(order()));
+        verify(requests).lock(1L, 2L, 3L);
+        verifyNoMoreInteractions(requests);
+        verifyNoInteractions(redis);
+    }
 
-        verifyNoInteractions(stockCache);
+    @Test
+    void earlyCloseMessageDoesNotCloseYoungOrder() {
+        prepareClose();
+        when(orderUpdate.update()).thenReturn(false);
+        assertFalse(orders.closeTimeoutOrder(1L));
+        verify(orderUpdate).apply("create_time <= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 1 MINUTE)");
+        verifyNoInteractions(stockService, redis);
+    }
+
+    @Test
+    void failedRejectionPersistenceLeavesBrokerResultUnknown() {
+        when(redis.execute(any(RedisScript.class), eq(Collections.emptyList()), eq("3"), eq("2"), eq("1"), eq("check")))
+                .thenReturn(-2L);
+        doThrow(new IllegalStateException("DB unavailable")).when(requests).rejectBeforeReservation(1L, 2L, 3L, -2L);
+        assertThrows(IllegalStateException.class, () -> orders.reserveVoucher(1L, 2L, 3L, true));
     }
 
     private void prepareBuyer() {
@@ -195,21 +213,20 @@ class VoucherOrderReservationTest {
         when(ids.nextId("order")).thenReturn(1L);
     }
 
-    private void prepareClose(Long result) {
+    private void prepareClose() {
+        doReturn(order()).when(orders).getById(1L);
+        OrderRequest request = new OrderRequest();
+        request.setState("CREATED");
+        when(requests.lock(1L, 2L, 3L)).thenReturn(request);
         doReturn(orderUpdate).when(orders).update();
         when(orderUpdate.set(anyString(), any())).thenReturn(orderUpdate);
         when(orderUpdate.eq(anyString(), any())).thenReturn(orderUpdate);
+        when(orderUpdate.apply(anyString())).thenReturn(orderUpdate);
         when(orderUpdate.update()).thenReturn(true);
-        when(stockService.update()).thenReturn(stockUpdate);
-        when(stockUpdate.setSql(anyString())).thenReturn(stockUpdate);
-        when(stockUpdate.eq(anyString(), any())).thenReturn(stockUpdate);
-        when(stockUpdate.update()).thenReturn(true);
-        when(redis.execute(any(RedisScript.class), eq(Collections.emptyList()), eq("2"), eq("3"), eq("1")))
-                .thenReturn(result);
     }
 
     private VoucherOrder order() {
-        return new VoucherOrder().setId(1L).setUserId(2L).setVoucherId(3L).setStatus(1);
+        return new VoucherOrder().setId(1L).setUserId(2L).setVoucherId(3L).setStatus(1).setCreateTime(LocalDateTime.now().minusMinutes(2));
     }
 
     private TransactionSendResult sent(LocalTransactionState state) {

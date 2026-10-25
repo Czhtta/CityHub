@@ -75,7 +75,8 @@ class SeckillReservationScriptTest {
     @AfterEach
     void cleanKeys() {
         redis.delete(List.of(stockKey, usersKey, ownersKey,
-                RedisConstants.SECKILL_TRANSACTION_KEY + orderA, RedisConstants.SECKILL_TRANSACTION_KEY + orderB));
+                RedisConstants.SECKILL_TRANSACTION_KEY + orderA, RedisConstants.SECKILL_TRANSACTION_KEY + orderB,
+                "seckill:released:" + orderA, "seckill:released:" + orderB));
     }
 
     @AfterAll
@@ -100,7 +101,7 @@ class SeckillReservationScriptTest {
         assertEquals("2", redis.opsForValue().get(stockKey));
         assertEquals(0L, reserve(orderB));
 
-        assertEquals(-2L, release(orderA));
+        assertEquals(-1L, release(orderA));
         assertReservedBy(orderB, "1");
 
         assertEquals(2L, release(orderB));
@@ -249,6 +250,7 @@ class SeckillReservationScriptTest {
         VoucherOrderServiceImpl orders = new VoucherOrderServiceImpl();
         ReflectionTestUtils.setField(orders, "stringRedisTemplate", template);
         ReflectionTestUtils.setField(orders, "seckillStockCache", mock(SeckillStockCache.class));
+        ReflectionTestUtils.setField(orders, "requestService", mock(com.hmdp.service.impl.OrderRequestService.class));
         return new SeckillTransactionListener(orders);
     }
 

@@ -2,6 +2,12 @@ package com.hmdp.service.impl;
 
 import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.hmdp.dto.OrderResultDTO;
+import com.hmdp.entity.OrderRequest;
+import com.hmdp.mapper.OrderRequestMapper;
+import com.hmdp.utils.RedisConstants;
+import org.springframework.dao.DuplicateKeyException;
 import com.hmdp.dto.PayCallbackDTO;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.SeckillVoucher;
@@ -27,6 +33,8 @@ import org.springframework.transaction.annotation.Transactional;
 import jakarta.annotation.Resource;
 import java.time.LocalDateTime;
 import java.util.Collections;
+import java.util.Objects;
+import java.util.Set;
 
 /**
  * <p>
@@ -54,20 +62,19 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Resource
     private SeckillStockCache seckillStockCache;
 
+    @Resource
+    private OrderRequestService requestService;
+    @Resource
+    private OrderRequestMapper requestMapper;
+
     /**
      * 脚本初始化
      */
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
-    /** 关单库存回滚脚本（Lua 原子执行：回补库存 + 移除下单记录，见 restore.lua） */
-    private static final DefaultRedisScript<Long> RESTORE_SCRIPT;
     static {
         SECKILL_SCRIPT=new DefaultRedisScript<>();
         SECKILL_SCRIPT.setLocation(new ClassPathResource("seckill.lua"));
         SECKILL_SCRIPT.setResultType(Long.class);
-
-        RESTORE_SCRIPT = new DefaultRedisScript<>();
-        RESTORE_SCRIPT.setLocation(new ClassPathResource("restore.lua"));
-        RESTORE_SCRIPT.setResultType(Long.class);
     }
 
     /** 订单状态（与 tb_voucher_order.status 对应） */
@@ -118,17 +125,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         if (sent.getLocalTransactionState() == LocalTransactionState.ROLLBACK_MESSAGE) {
             try {
                 long result = reserveVoucher(orderId, userId, voucherId, true);
-                if (result == 1) {
-                    return Result.fail("库存不足");
-                }
-                if (result == -1) {
-                    return Result.fail("秒杀已结束或不存在");
-                }
-                if (result == 2) {
-                    return Result.fail("不能重复下单");
-                }
-                if (result == -2) {
-                    return Result.fail("预占已终止，请重试");
+                if (result != 0) {
+                    return new Result(false, OrderRequestService.rejectionReason(result), orderId, null);
                 }
             } catch (Exception e) {
                 log.warn("事务回滚结果待确认，orderId: {}", orderId, e);
@@ -149,7 +147,6 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     }
 
     private Result pendingOrder(long orderId) {
-        // shortcut: 请求终态查询尚未实现，先保留原订单号，未知结果不能提示确定失败。
         return new Result(false, "下单结果待确认，请保留订单号，勿重复提交", orderId, null);
     }
 
@@ -166,6 +163,9 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         }
         if (result == 0) {
             seckillStockCache.invalidate(voucherId);
+        } else {
+            // 拒绝不会投递给消费者，必须在向 Broker 回滚前留下持久化结果。
+            requestService.rejectBeforeReservation(orderId, userId, voucherId, result);
         }
         return result;
     }
@@ -177,21 +177,80 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 || voucherId == null || voucherId <= 0) {
             throw new IllegalArgumentException("订单、用户和优惠券 ID 必须为正数");
         }
+        OrderRequest request = requestService.lock(orderId, userId, voucherId);
+        if (!"PROCESSING".equals(request.getState())) return;
         VoucherOrder order = new VoucherOrder()
-                .setId(orderId)
-                .setUserId(userId)
-                .setVoucherId(voucherId)
-                .setStatus(STATUS_UNPAID);
-        if (!save(order)) {
-            throw new IllegalStateException("订单保存失败，orderId: " + orderId);
+                .setId(orderId).setUserId(userId).setVoucherId(voucherId).setStatus(STATUS_UNPAID);
+        try {
+            if (!save(order)) throw new IllegalStateException("订单保存失败，orderId: " + orderId);
+        } catch (DuplicateKeyException conflict) {
+            // 共享当前读既能看到刚提交的订单，也避免多个拒绝请求从共享锁升级死锁。
+            VoucherOrder existing = baseMapper.selectOne(new QueryWrapper<VoucherOrder>()
+                    .eq("id", orderId).last("FOR SHARE"));
+            if (existing != null) {
+                if (!Objects.equals(existing.getUserId(), userId) || !Objects.equals(existing.getVoucherId(), voucherId)) {
+                    throw conflict;
+                }
+                // shortcut: 旧订单完整性依赖升级前核查，不据此修复历史半完成订单。
+                requestService.finish(orderId, "CREATED", null, false);
+                return;
+            }
+            VoucherOrder active = baseMapper.selectOne(new QueryWrapper<VoucherOrder>()
+                    .eq("user_id", userId).eq("voucher_id", voucherId).ne("status", STATUS_CANCELED)
+                    .last("FOR SHARE"));
+            if (active == null) throw conflict;
+            requestService.finish(orderId, "REJECTED", "不能重复下单", true);
+            return;
         }
         boolean deducted = seckillVoucherService.update(new UpdateWrapper<SeckillVoucher>()
-                .setSql("stock = stock - 1")
-                .eq("voucher_id", voucherId)
-                .gt("stock", 0));
+                .setSql("stock = stock - 1").eq("voucher_id", voucherId).gt("stock", 0));
         if (!deducted) {
-            throw new IllegalStateException("数据库库存不足或优惠券不存在，voucherId: " + voucherId);
+            // 尚未提交的订单不能保留；拒绝与释放待办在当前事务一起提交。
+            if (!removeById(orderId)) throw new IllegalStateException("撤销未提交订单失败，orderId: " + orderId);
+            requestService.finish(orderId, "REJECTED", "数据库库存不足或优惠券不存在", true);
+            return;
         }
+        requestService.finish(orderId, "CREATED", null, false);
+    }
+
+    @Override
+    public Result queryOrderResult(Long orderId) {
+        if (orderId == null || orderId <= 0) throw new IllegalArgumentException("订单 ID 必须为正数");
+        Long userId = UserHolder.getUser().getId();
+        OrderRequest request = requestMapper.selectById(orderId);
+        if (request != null && !Objects.equals(request.getUserId(), userId)) return unavailableResult();
+        if (request != null && "REJECTED".equals(request.getState())) {
+            return Result.ok(new OrderResultDTO(orderId.toString(), "REJECTED", request.getReason(), null));
+        }
+        VoucherOrder order = getById(orderId);
+        if (order != null) {
+            if (!Objects.equals(order.getUserId(), userId)) return unavailableResult();
+            String state = switch (order.getStatus()) {
+                case 1 -> "UNPAID";
+                case 2 -> "PAID";
+                case 3 -> "USED";
+                case 4 -> "CLOSED";
+                case 5 -> "REFUNDING";
+                case 6 -> "REFUNDED";
+                default -> "UNKNOWN";
+            };
+            return Result.ok(new OrderResultDTO(orderId.toString(), state, null, order.getStatus()));
+        }
+        // 只读查询，不调用会封口的回查 Lua；无记录不能解释为拒绝。
+        String saved = stringRedisTemplate.opsForValue().get(RedisConstants.SECKILL_TRANSACTION_KEY + orderId);
+        if (saved == null) return unavailableResult();
+        String[] parts = saved.split(":", -1);
+        if (parts.length != 3 || !parts[0].matches("[1-9][0-9]*") || !userId.toString().equals(parts[1])) {
+            return unavailableResult();
+        }
+        if ("0".equals(parts[2])) return Result.ok(new OrderResultDTO(orderId.toString(), "PROCESSING", null, null));
+        if (!Set.of("-2", "-1", "1", "2").contains(parts[2])) return unavailableResult();
+        return Result.ok(new OrderResultDTO(orderId.toString(), "REJECTED",
+                OrderRequestService.rejectionReason(Long.parseLong(parts[2])), null));
+    }
+
+    private Result unavailableResult() {
+        return Result.fail("订单不存在或结果尚未确认，请保留原订单号稍后查询");
     }
 
 
@@ -261,49 +320,33 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Override
     @Transactional
     public boolean closeTimeoutOrder(VoucherOrder order) {
-        return doCloseTimeoutOrder(order);
+        return closeTimeoutOrder(order.getId());
     }
 
-    private long releaseReservation(Long orderId, Long userId, Long voucherId) {
-        Long restored = stringRedisTemplate.execute(
-                RESTORE_SCRIPT,
-                Collections.emptyList(),
-                userId.toString(), voucherId.toString(), orderId.toString());
-        if (restored == null || restored < -1) {
-            throw new IllegalStateException("Redis 预占无法安全释放，orderId: " + orderId + ", result: " + restored);
-        }
-        seckillStockCache.invalidate(voucherId);
-        return restored;
-    }
-
-    /**
-     * 关单核心逻辑（幂等，乐观锁）：
-     * <ol>
-     *   <li>CAS 关单：{@code update tb_voucher_order set status=4 where id=? and status=1}，
-     *       与支付回调（status=1→2）互斥，已支付 / 已关闭订单影响 0 行；</li>
-     *   <li>DB 秒杀库存回补；</li>
-     *   <li>Redis 回补：Lua 原子执行【库存 +1、移除用户下单记录（恢复一人一单资格）】，见 restore.lua。</li>
-     * </ol>
-     */
+    /** 关单、DB 回补和释放待办同事务；Redis 由后台提交后处理。 */
     private boolean doCloseTimeoutOrder(VoucherOrder order) {
+        if (order.getStatus() != STATUS_UNPAID) return false;
+        OrderRequest request = requestService.lock(order.getId(), order.getUserId(), order.getVoucherId());
+        if ("REJECTED".equals(request.getState())) throw new IllegalStateException("拒绝请求不应存在业务订单");
+        if ("PROCESSING".equals(request.getState())) {
+            requestService.finish(order.getId(), "CREATED", null, false);
+        }
         boolean closed = update()
                 .set("status", STATUS_CANCELED)
                 .set("pay_time", null)
                 .eq("id", order.getId())
                 .eq("status", STATUS_UNPAID)
+                .apply("create_time <= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 1 MINUTE)")
                 .update();
         if (!closed) {
             // 期间已被支付或已关闭，跳过
             return false;
         }
-        // 数据库秒杀库存回补（CAS：stock = stock + 1）
-        seckillVoucherService.update()
-                .setSql("stock = stock + 1")
-                .eq("voucher_id", order.getVoucherId())
-                .update();
-        long restored = releaseReservation(order.getId(), order.getUserId(), order.getVoucherId());
-        log.info("订单超时关单成功并释放库存，orderId: {}, voucherId: {}, Redis 回补后库存: {}",
-                order.getId(), order.getVoucherId(), restored);
+        boolean restored = seckillVoucherService.update(new UpdateWrapper<SeckillVoucher>()
+                .setSql("stock = stock + 1").eq("voucher_id", order.getVoucherId()));
+        if (!restored) throw new IllegalStateException("数据库回补失败，voucherId: " + order.getVoucherId());
+        requestService.finish(order.getId(), "CREATED", null, true);
+        log.info("订单超时关闭，Redis 释放待办已保存，orderId: {}", order.getId());
         return true;
     }
 }
