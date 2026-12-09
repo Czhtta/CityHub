@@ -39,19 +39,26 @@ export SPRING_PROFILES_ACTIVE=perf
 # 依赖不重建（保留数据）；broker 需带新的 BROKER_IP 重建；--no-deps 避免连带重建 mysql/redis
 "${DC[@]}" up -d mysql redis rmqnamesrv
 "${DC[@]}" up -d --no-deps --force-recreate rmqbroker
-sleep 10
+deploy/init-topics.sh
 BUILD=(); [[ "$SKIP_BUILD" == 1 ]] || BUILD=(--build)
-"${DC[@]}" up -d --no-deps "${BUILD[@]}" --force-recreate app1 app2 nginx
+"${DC[@]}" up -d --no-deps ${BUILD[@]+"${BUILD[@]}"} --force-recreate app1 app2 nginx
 
-echo "waiting for app via nginx ..."
+echo "waiting for app1/app2 to finish starting ..."
 for i in $(seq 1 90); do
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$URL/collection/0" || true)
-  [[ "$code" != 000 && "$code" != 502 && "$code" != 503 && "$code" != 504 ]] && break
+  n=0; for c in raredrop-app1-1 raredrop-app2-1; do docker logs "$c" 2>&1 | grep -q "Started RareDropApplication" && n=$((n+1)); done
+  (( n == 2 )) && break
   sleep 2
-  [[ $i == 90 ]] && { echo "app not healthy after 180s" >&2; "${DC[@]}" logs --tail 50 app1 >&2; exit 1; }
+  [[ $i == 90 ]] && { echo "apps not started after 180s" >&2; "${DC[@]}" logs --tail 50 app1 >&2; exit 1; }
 done
-# 两个实例都要起来：nginx 轮询，多探几次
-for _ in 1 2 3 4 5 6; do curl -s -o /dev/null --max-time 3 "$URL/collection/0" || true; done
+# nginx 在实例启动期间连接被拒会把上游标记为不可用（fail_timeout 10s），要连续拿到 200 才算就绪
+ok=0
+for i in $(seq 1 60); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$URL/perf/admin-token" || true)
+  if [[ "$code" == 200 ]]; then ok=$((ok+1)); else ok=0; fi
+  (( ok >= 6 )) && break
+  sleep 1
+done
+(( ok >= 6 )) || { echo "nginx upstream not healthy" >&2; exit 1; }
 
 # --- 2. seed ----------------------------------------------------------------
 curl -sf -X POST "$URL/perf/reset" >/dev/null

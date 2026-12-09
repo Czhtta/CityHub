@@ -3,7 +3,7 @@
 数字藏品限量发售交易系统（Spring Boot 3.2 单体，双实例部署）。规格见 `docs/spec.md`，它是验收依据；取舍见 `docs/adr/`。
 
 ## 命令
-- 依赖：`docker compose -f deploy/docker-compose.yml up -d mysql redis rmqnamesrv rmqbroker`（MySQL 3307、Redis 6380、NameServer 9876）
+- 依赖：`docker compose -f deploy/docker-compose.yml up -d mysql redis rmqnamesrv rmqbroker`（MySQL 3307、Redis 6380、NameServer 9876），然后 `deploy/init-topics.sh` 预建主题（必须在应用启动前）
 - 构建：`mvn -q -DskipTests package`；测试：`mvn test`（集成测试连上面的真实容器，不用 mock 中间件）
 - 单测一个类：`mvn test -Dtest=ClassName`
 

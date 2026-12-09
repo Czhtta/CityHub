@@ -86,7 +86,7 @@
           <hashTree>
             <SyncTimer guiclass="TestBeanGUI" testclass="SyncTimer" testname="rendezvous" enabled="true">
               <intProp name="groupSize">0</intProp>
-              <longProp name="timeoutInMs">${__P(syncTimeout,60000)}</longProp>
+              <stringProp name="timeoutInMs">${__P(syncTimeout,60000)}</stringProp>
             </SyncTimer>
             <hashTree/>
           </hashTree>
