@@ -33,8 +33,11 @@ public class CollectionAdminService {
     public void preheat(long id) {
         int n = mapper.update(null, new LambdaUpdateWrapper<Collection>()
                 .set(Collection::getState, "ON").eq(Collection::getId, id).eq(Collection::getState, "DRAFT"));
-        if (n == 0) throw new BizException("藏品不存在或已预热");
         Collection c = mapper.selectById(id);
+        // 允许重试：DB 已是 ON 但 Redis 一个 key 都没写进去（上次预热写 Redis 失败）。在售中的数据绝不覆盖。
+        if (n == 0 && !(c != null && "ON".equals(c.getState()) && inventory.isEmpty(id))) {
+            throw new BizException("藏品不存在或已预热");
+        }
         inventory.preheat(c);
         detailCache.preload(c);
     }

@@ -25,6 +25,12 @@ public interface TradeOrderMapper extends BaseMapper<TradeOrder> {
             "ORDER BY id LIMIT #{limit}")
     List<Long> findExpired(@Param("lastId") long lastId, @Param("limit") int limit);
 
+    /** 已关单但 DB 没有回补流水（关单消息丢了）：LEFT JOIN 找缺失，同样游标分页。 */
+    @Select("SELECT o.* FROM trade_order o LEFT JOIN inventory_flow f ON f.order_id = o.id AND f.op_type = 'INCREASE' " +
+            "WHERE o.status = 'CLOSED' AND f.id IS NULL AND o.update_time <= NOW() - INTERVAL 1 MINUTE AND o.id > #{lastId} " +
+            "ORDER BY o.id LIMIT #{limit}")
+    List<TradeOrder> findClosedWithoutRestock(@Param("lastId") long lastId, @Param("limit") int limit);
+
     @Select("SELECT COALESCE(SUM(qty), 0) FROM trade_order WHERE user_id = #{userId} AND collection_id = #{cid} " +
             "AND status IN ('WAIT_PAY', 'PAID')")
     int sumValidQty(@Param("userId") long userId, @Param("cid") long cid);

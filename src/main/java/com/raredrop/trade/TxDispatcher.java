@@ -69,7 +69,10 @@ public class TxDispatcher implements RocketMQLocalTransactionListener {
             }
             CloseMessage m = json.readValue(body(msg), CloseMessage.class);
             TradeOrder o = orderMapper.selectById(m.orderId());
-            return o != null && OrderStatus.CLOSED.equals(o.getStatus()) ? COMMIT : ROLLBACK;
+            if (o == null) return ROLLBACK;
+            if (OrderStatus.CLOSED.equals(o.getStatus())) return COMMIT;
+            // 仍是 WAIT_PAY：本地 UPDATE 可能还在等行锁，此时判回滚会让迟到的关单丢掉回补。继续等下一次回查。
+            return OrderStatus.WAIT_PAY.equals(o.getStatus()) ? UNKNOWN : ROLLBACK;
         } catch (Exception e) {
             log.warn("tx check failed, broker will retry", e);
             return UNKNOWN;

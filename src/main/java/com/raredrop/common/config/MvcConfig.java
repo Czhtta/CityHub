@@ -1,5 +1,6 @@
 package com.raredrop.common.config;
 
+import com.raredrop.common.interceptor.AdminInterceptor;
 import com.raredrop.common.interceptor.LoginInterceptor;
 import com.raredrop.common.interceptor.RefreshTokenInterceptor;
 import lombok.RequiredArgsConstructor;
@@ -20,5 +21,6 @@ public class MvcConfig implements WebMvcConfigurer {
                 .excludePathPatterns("/user/code", "/user/login", "/collection/**", "/pay/callback",
                         "/perf/**", "/actuator/**", "/error")
                 .order(1);
+        registry.addInterceptor(new AdminInterceptor()).addPathPatterns("/admin/**").order(2);
     }
 }

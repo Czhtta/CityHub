@@ -21,7 +21,7 @@ public class RedisInventory {
     @Getter
     public enum BuyResult {
         OK(0, "抢购成功"), NOT_STARTED(1, "尚未开售"), ENDED(2, "已结束"), LIMIT_EXCEEDED(3, "超出限购数量"),
-        SOLD_OUT(4, "已售罄"), ROLLED_BACK(5, "请求已失效，请重新下单"), NOT_PREHEATED(-1, "藏品不存在或未开售");
+        SOLD_OUT(4, "已售罄"), INSUFFICIENT(6, "剩余数量不足"), ROLLED_BACK(5, "请求已失效，请重新下单"), NOT_PREHEATED(-1, "藏品不存在或未开售");
 
         private final int code;
         private final String message;
@@ -57,6 +57,12 @@ public class RedisInventory {
                 "limit", String.valueOf(c.getLimitPerUser()),
                 "state", c.getState()));
         redis.opsForValue().set(RedisKeys.stock(cid), String.valueOf(c.getStock()));
+    }
+
+    /** 该藏品在 Redis 里没有任何库存相关数据（从未预热成功）。 */
+    public boolean isEmpty(long cid) {
+        Long n = redis.countExistingKeys(RedisKeys.buyKeys(cid));
+        return n != null && n == 0;
     }
 
     public void setState(long cid, String state) {

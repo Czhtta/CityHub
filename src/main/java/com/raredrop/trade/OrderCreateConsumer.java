@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.raredrop.order.OrderStatus;
 import com.raredrop.order.OrderStatusMarker;
 import com.raredrop.order.OrderWriter;
+import com.raredrop.order.TradeOrder;
+import com.raredrop.order.TradeOrderMapper;
 import com.raredrop.order.TimeoutScheduler;
 import lombok.RequiredArgsConstructor;
 import lombok.SneakyThrows;
@@ -28,6 +30,7 @@ public class OrderCreateConsumer implements RocketMQListener<String> {
     private final OrderWriter writer;
     private final OrderStatusMarker marker;
     private final TimeoutScheduler timeoutScheduler;
+    private final TradeOrderMapper orderMapper;
     private final ObjectMapper json;
 
     @Value("${raredrop.trade.pay-timeout:15m}")
@@ -37,9 +40,17 @@ public class OrderCreateConsumer implements RocketMQListener<String> {
     @SneakyThrows
     public void onMessage(String body) {
         OrderMessage m = json.readValue(body, OrderMessage.class);
-        LocalDateTime expireAt = LocalDateTime.now().plus(payTimeout);
+        LocalDateTime expireAt = TimeoutScheduler.expireAt(payTimeout);
         try {
-            if (writer.create(m, expireAt) == OrderWriter.Outcome.DUPLICATE) return;
+            if (writer.create(m, expireAt) == OrderWriter.Outcome.DUPLICATE) {
+                // 可能是上次 DB 已提交、写标记/发定时消息前进程挂了：按 DB 状态补齐（重复关单消息无害）
+                TradeOrder o = orderMapper.selectById(m.orderId());
+                if (o != null) {
+                    marker.set(o.getId(), o.getUserId(), o.getCollectionId(), o.getStatus());
+                    if (OrderStatus.WAIT_PAY.equals(o.getStatus())) timeoutScheduler.schedule(o.getId(), o.getExpireAt());
+                }
+                return;
+            }
         } catch (OrderWriter.StockMismatchException e) {
             writer.markFailed(m);
             marker.set(m.orderId(), m.userId(), m.collectionId(), OrderStatus.FAILED);

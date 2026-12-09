@@ -1,6 +1,11 @@
 package com.raredrop.order;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.raredrop.trade.CloseMessage;
+import com.raredrop.trade.Topics;
 import lombok.RequiredArgsConstructor;
+import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.springframework.messaging.support.MessageBuilder;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
@@ -21,6 +26,8 @@ public class TimeoutScanJob {
     private final TradeOrderMapper orderMapper;
     private final CloseService closeService;
     private final RedissonClient redisson;
+    private final RocketMQTemplate mq;
+    private final ObjectMapper json;
 
     @Scheduled(fixedDelayString = "${raredrop.close-scan.interval:PT30S}", initialDelayString = "PT20S")
     public void scheduled() {
@@ -28,9 +35,30 @@ public class TimeoutScanJob {
         if (!lock.tryLock()) return;
         try {
             int closed = scanOnce();
-            if (closed > 0) log.info("timeout scan closed {} orders", closed);
+            int resent = resendMissingRestocks();
+            if (closed + resent > 0) log.info("timeout scan closed {} orders, resent {} restocks", closed, resent);
         } finally {
             lock.unlock();
+        }
+    }
+
+    /** 补发丢失的关单回补消息（CloseConsumer 幂等，重复投递无害）。@return 补发数 */
+    public int resendMissingRestocks() {
+        long lastId = 0;
+        int resent = 0;
+        while (true) {
+            List<TradeOrder> os = orderMapper.findClosedWithoutRestock(lastId, PAGE);
+            for (TradeOrder o : os) {
+                try {
+                    CloseMessage m = new CloseMessage(o.getId(), o.getUserId(), o.getCollectionId(), o.getQty(), o.getCloseType());
+                    mq.syncSend(Topics.ORDER_CLOSE, MessageBuilder.withPayload(json.writeValueAsString(m)).build());
+                    resent++;
+                } catch (Exception e) {
+                    log.warn("resend restock for order {} failed", o.getId(), e);
+                }
+            }
+            if (os.size() < PAGE) return resent;
+            lastId = os.get(os.size() - 1).getId();
         }
     }
 

@@ -60,6 +60,14 @@ class BuyScriptTest {
     }
 
     @Test
+    void insufficientIsNotSoldOut() {
+        onSale(1, 5);
+        assertThat(inventory.reserve(cid, 1L, 7L, 2)).isEqualTo(BuyResult.INSUFFICIENT);
+        assertThat(inventory.reserve(cid, 2L, 7L, 1)).isEqualTo(BuyResult.OK);
+        assertThat(inventory.reserve(cid, 3L, 8L, 1)).isEqualTo(BuyResult.SOLD_OUT);
+    }
+
+    @Test
     void rejectsOutsideSaleWindowAndWhenNotPreheated() {
         assertThat(inventory.reserve(cid, 1L, 7L, 1)).isEqualTo(BuyResult.NOT_PREHEATED);
         preheat(5, 1, LocalDateTime.now().plusMinutes(5), LocalDateTime.now().plusHours(1));

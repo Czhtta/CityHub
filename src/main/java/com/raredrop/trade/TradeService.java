@@ -75,6 +75,12 @@ public class TradeService {
             r = mq.sendMessageInTransaction(Topics.ORDER_CREATE, message(m, Topics.TX_BUY), arg);
             fault.afterSend();
         } catch (Exception e) {
+            if (arg.result == null) {
+                // 半消息没发成功（或结果未知），本地事务没执行过：主动回查一次并封口，
+                // 有流水就是成功；没有就封口，之后 Broker 的回查和迟到的执行都只会得到"回滚"
+                BuyResult checked = inventory.check(m.collectionId(), m.orderId());
+                if (checked != BuyResult.OK) throw new BizException("下单失败，请重试");
+            }
             log.warn("buy result uncertain, order {} left to broker check", m.orderId(), e);
             return processing(m);
         }
@@ -104,7 +110,7 @@ public class TradeService {
     }
 
     private BuyResponse buySync(OrderMessage m) {
-        LocalDateTime expireAt = LocalDateTime.now().plus(payTimeout);
+        LocalDateTime expireAt = TimeoutScheduler.expireAt(payTimeout);
         syncTrade.buy(m, expireAt);
         marker.set(m.orderId(), m.userId(), m.collectionId(), OrderStatus.WAIT_PAY);
         timeoutScheduler.schedule(m.orderId(), expireAt);
