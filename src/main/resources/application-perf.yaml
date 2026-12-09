@@ -1,0 +1,7 @@
+# 压测 profile：压测机从单个 IP 打全部流量，放开 IP / 全局限流；用户维度保持 5/1s。
+raredrop:
+  ratelimit:
+    rules:
+      buy:
+        ip: 1000000/1s
+        global: 1000000/1s
