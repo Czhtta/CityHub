@@ -17,7 +17,7 @@
 | 支付与关单竞态 | 支付回调和关单都对状态做条件更新，只有一方成功；关单后到达的支付自动退款 | `pay/PayService` |
 | 对账 | 下单后延迟做旁路验证；定时按订单号逐单比对 Redis 流水和 DB 流水，可自动修复的就修复，修复不了的登记为人工处理 | `check/` |
 | 读多写少 | Caffeine 本地缓存 + Redis，通过 Pub/Sub 广播失效；本地"售罄"标记，售罄后请求不再访问 Redis | `collection/`、`common/cache/` |
-| 限流 | 用户 / IP / 全局三级令牌桶（Lua），只信任可信代理传来的 X-Forwarded-For | `common/ratelimit/` |
+| 限流 | 用户 / IP / 全局三个维度的滑动窗口限流（Redis ZSet + Lua，一次调用同时判定三个维度），只信任可信代理传来的 X-Forwarded-For | `common/ratelimit/` |
 
 设计取舍见 `docs/adr/`。不变量 I1–I5（不超卖、不少卖、逐单流水一致、不超限购、关单后到达的支付必须退款）见 `docs/spec.md` §0，所有测试和压测都以它们为判定标准。
 
