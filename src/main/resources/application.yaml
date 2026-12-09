@@ -43,6 +43,19 @@ raredrop:
     pay-timeout: 15m
   pay:
     callback-secret: ${PAY_CALLBACK_SECRET:dev-secret}
+  cache:
+    local-ttl: 60s       # 藏品详情 Caffeine TTL（广播丢失时的最长不一致时间）
+  soldout:
+    ttl: 5s              # 本地售罄标记存活时间
+  ratelimit:
+    enabled: true
+    # 只有来自这些地址（nginx）的请求才信任 X-Forwarded-For 的最右值
+    trusted-proxies: 127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+    rules:               # <count>/<window>，覆盖 @RateLimit 注解上的默认值
+      buy:
+        user: 5/1s
+        ip: 50/1s
+        global: 5000/1s
   fault:                 # 故障注入，默认全关（spec §8）
     send-timeout-rate: 0
     lost-commit-rate: 0
