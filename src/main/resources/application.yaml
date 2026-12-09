@@ -56,6 +56,10 @@ raredrop:
         user: 5/1s
         ip: 50/1s
         global: 5000/1s
+  check:                 # 一致性兜底（spec §6）
+    side-verify-delay: 5s  # 下单后多久检查 DB 是否已有订单
+    grace: 60s           # 对账只看早于 now-grace 的流水，避开在途消息
+    interval: PT5M       # 定时对账间隔
   fault:                 # 故障注入，默认全关（spec §8）
     send-timeout-rate: 0
     lost-commit-rate: 0

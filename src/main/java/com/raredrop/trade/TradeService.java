@@ -1,6 +1,7 @@
 package com.raredrop.trade;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.raredrop.check.SideVerifier;
 import com.raredrop.collection.CollectionDetailCache;
 import com.raredrop.collection.CollectionVO;
 import com.raredrop.common.cache.SoldOutMarker;
@@ -43,6 +44,7 @@ public class TradeService {
     private final TimeoutScheduler timeoutScheduler;
     private final SyncTradeService syncTrade;
     private final FaultInjector fault;
+    private final SideVerifier sideVerifier;
     private final ObjectMapper json;
 
     @Value("${raredrop.trade.mode:tx-mq}")
@@ -76,14 +78,17 @@ public class TradeService {
             fault.afterSend();
         } catch (Exception e) {
             log.warn("buy result uncertain, order {} left to broker check", m.orderId(), e);
+            sideVerifier.schedule(m.orderId(), m.collectionId());
             return processing(m);
         }
         switch (r.getLocalTransactionState()) {
             case COMMIT_MESSAGE:
+                sideVerifier.schedule(m.orderId(), m.collectionId());
                 return processing(m);
             case ROLLBACK_MESSAGE:
                 throw reject(m.collectionId(), arg.result);
             default: // UNKNOW
+                sideVerifier.schedule(m.orderId(), m.collectionId());
                 return processing(m);
         }
     }
