@@ -1,0 +1,40 @@
+# 依赖：docker compose -f deploy/docker-compose.yml up -d mysql redis rmqnamesrv rmqbroker
+name: raredrop
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: raredrop
+      TZ: UTC
+    command: ["--max_connections=1000", "--innodb_buffer_pool_size=1G"]
+    ports: ["3307:3306"]
+    volumes:
+      - ../src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-praredrop"]
+      interval: 5s
+      retries: 30
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports: ["6380:6379"]
+
+  rmqnamesrv:
+    image: apache/rocketmq:5.3.1
+    command: sh mqnamesrv
+    environment:
+      JAVA_OPT_EXT: "-Xms256m -Xmx256m"
+    ports: ["9876:9876"]
+
+  rmqbroker:
+    image: apache/rocketmq:5.3.1
+    command: sh mqbroker -c /home/rocketmq/broker.conf
+    depends_on: [rmqnamesrv]
+    environment:
+      NAMESRV_ADDR: rmqnamesrv:9876
+      JAVA_OPT_EXT: "-Xms1g -Xmx1g"
+    ports: ["10909:10909", "10911:10911", "10912:10912"]
+    volumes:
+      - ./broker.conf:/home/rocketmq/broker.conf.tpl:ro
+    entrypoint: ["sh", "-c", "sed \"s/__BROKER_IP__/${BROKER_IP:-127.0.0.1}/\" /home/rocketmq/broker.conf.tpl > /home/rocketmq/broker.conf && exec \"$$0\" \"$$@\""]

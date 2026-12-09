@@ -1,36 +1,53 @@
 server:
-  port: 8081
+  port: ${PORT:8081}
+  shutdown: graceful
+  tomcat:
+    threads:
+      max: 200
 spring:
   application:
-    name: hmdp
+    name: raredrop
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://127.0.0.1:3306/dingping?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
+    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3307}/raredrop?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=LOCAL&forceConnectionTimeZoneToSession=true&rewriteBatchedStatements=true
     username: root
-    password: 290390
+    password: ${MYSQL_PASSWORD:raredrop}
+    hikari:
+      maximum-pool-size: ${DB_POOL:30}
   data:
     redis:
-      host: 127.0.0.1
-      port: 6379
-      password: 9b09b97b22181283
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6380}
+      password: ${REDIS_PASSWORD:}
       lettuce:
         pool:
-          max-active: 30
-          max-idle: 15
-          min-idle: 5
-          time-between-eviction-runs: 10s
+          max-active: 64
+          max-idle: 32
+          min-idle: 8
   jackson:
-    default-property-inclusion: non_null # JSON处理时忽略非空字段
+    default-property-inclusion: non_null
 
-# RocketMQ
 rocketmq:
-  name-server: 127.0.0.1:9876
+  name-server: ${ROCKETMQ_NAMESRV:127.0.0.1:9876}
   producer:
-    group: seckill-order-producer
+    group: raredrop-producer
+    send-message-timeout: 3000
 
 mybatis-plus:
-  type-aliases-package: com.hmdp.entity # 别名扫描包
+  configuration:
+    map-underscore-to-camel-case: true
+
+raredrop:
+  trade:
+    mode: tx-mq          # tx-mq | plain-mq | sync（后两种是压测对照组，见 ADR-004）
+    pay-timeout: 15m
+  pay:
+    callback-secret: ${PAY_CALLBACK_SECRET:dev-secret}
+  fault:                 # 故障注入，默认全关（spec §8）
+    send-timeout-rate: 0
+    lost-commit-rate: 0
+    crash-after-reserve-rate: 0
 
 logging:
   level:
-    com.hmdp: debug
+    com.raredrop: info
