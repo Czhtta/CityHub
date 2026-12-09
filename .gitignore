@@ -9,6 +9,12 @@ target/
 *.log
 logs/
 
+# 压测产物：只提交 summary.md / statistics.json
+perf/results/*/dashboard/
+perf/results/*/*.jtl
+perf/results/*/tokens.csv
+perf/results/*/run.log
+
 # 系统文件
 .DS_Store
 Thumbs.db
