@@ -1,8 +1,9 @@
 package com.raredrop.trade;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.raredrop.collection.Collection;
-import com.raredrop.collection.CollectionMapper;
+import com.raredrop.collection.CollectionDetailCache;
+import com.raredrop.collection.CollectionVO;
+import com.raredrop.common.cache.SoldOutMarker;
 import com.raredrop.common.BizException;
 import com.raredrop.common.RedisIdWorker;
 import com.raredrop.inventory.RedisInventory;
@@ -36,7 +37,8 @@ public class TradeService {
     private final RocketMQTemplate mq;
     private final RedisInventory inventory;
     private final RedisIdWorker idWorker;
-    private final CollectionMapper collectionMapper;
+    private final CollectionDetailCache detailCache;
+    private final SoldOutMarker soldOut;
     private final OrderStatusMarker marker;
     private final TimeoutScheduler timeoutScheduler;
     private final SyncTradeService syncTrade;
@@ -53,9 +55,11 @@ public class TradeService {
         int qty = req.qty() == null ? 1 : req.qty();
         if (qty < 1 || qty > MAX_QTY) throw new BizException("购买数量需在 1~" + MAX_QTY + " 之间");
         long cid = req.collectionId();
-        Collection c = collectionMapper.selectById(cid);
+        // 售罄后的流量往往比开售时还大：本地标记直接拦掉，不再打到 Redis
+        if (soldOut.isSoldOut(cid)) throw new BizException(BuyResult.SOLD_OUT.getMessage());
+        CollectionVO c = detailCache.get(cid);
         if (c == null) throw new BizException("藏品不存在");
-        OrderMessage m = new OrderMessage(idWorker.nextId("order"), userId, cid, qty, c.getPrice() * qty);
+        OrderMessage m = new OrderMessage(idWorker.nextId("order"), userId, cid, qty, c.price() * qty);
         return switch (mode) {
             case "plain-mq" -> buyPlain(m);
             case "sync" -> buySync(m);
@@ -78,7 +82,7 @@ public class TradeService {
             case COMMIT_MESSAGE:
                 return processing(m);
             case ROLLBACK_MESSAGE:
-                throw new BizException(arg.result == null ? "下单失败，请重试" : arg.result.getMessage());
+                throw reject(m.collectionId(), arg.result);
             default: // UNKNOW
                 return processing(m);
         }
@@ -87,7 +91,7 @@ public class TradeService {
     /** 对照组：Lua 预扣 → 普通消息；发送"失败"就撤销预扣（发送超时其实可能已经发出去了）。 */
     private BuyResponse buyPlain(OrderMessage m) {
         BuyResult r = inventory.reserve(m.collectionId(), m.orderId(), m.userId(), m.qty());
-        if (r != BuyResult.OK) throw new BizException(r.getMessage());
+        if (r != BuyResult.OK) throw reject(m.collectionId(), r);
         if (fault.crashAfterReserve()) return processing(m); // 模拟：预扣后、发消息前进程挂了
         try {
             mq.syncSend(Topics.ORDER_CREATE, message(m, null), 3000);
@@ -105,6 +109,12 @@ public class TradeService {
         marker.set(m.orderId(), m.userId(), m.collectionId(), OrderStatus.WAIT_PAY);
         timeoutScheduler.schedule(m.orderId(), expireAt);
         return new BuyResponse(String.valueOf(m.orderId()), OrderStatus.WAIT_PAY);
+    }
+
+    private BizException reject(long cid, BuyResult r) {
+        if (r == null) return new BizException("下单失败，请重试");
+        if (r == BuyResult.SOLD_OUT) soldOut.mark(cid);
+        return new BizException(r.getMessage());
     }
 
     private BuyResponse processing(OrderMessage m) {

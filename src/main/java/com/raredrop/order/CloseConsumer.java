@@ -1,6 +1,7 @@
 package com.raredrop.order;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.raredrop.common.cache.SoldOutMarker;
 import com.raredrop.inventory.RedisInventory;
 import com.raredrop.trade.CloseMessage;
 import com.raredrop.trade.Topics;
@@ -20,6 +21,7 @@ public class CloseConsumer implements RocketMQListener<String> {
     private final OrderWriter writer;
     private final RedisInventory inventory;
     private final OrderStatusMarker marker;
+    private final SoldOutMarker soldOut;
     private final ObjectMapper json;
 
     @Override
@@ -27,8 +29,11 @@ public class CloseConsumer implements RocketMQListener<String> {
     public void onMessage(String body) {
         CloseMessage m = json.readValue(body, CloseMessage.class);
         writer.restoreDb(m);
-        if (inventory.restore(m.collectionId(), m.orderId()) == 0) {
+        long restored = inventory.restore(m.collectionId(), m.orderId());
+        if (restored == 0) {
             log.warn("[ALERT] no Redis DECREASE flow for closed order {}, left to reconciliation", m.orderId());
+        } else if (restored == 1) {
+            soldOut.clearEverywhere(m.collectionId()); // 名额放回来了，各实例清除售罄标记
         }
         marker.set(m.orderId(), m.userId(), m.collectionId(), OrderStatus.CLOSED);
     }

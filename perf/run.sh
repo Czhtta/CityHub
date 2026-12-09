@@ -17,7 +17,8 @@ THREADS="${THREADS:-$USERS}"; LOOPS="${LOOPS:-1}"; RAMPUP="${RAMPUP:-5}"; SYNC="
 SCENARIO="${SCENARIO:-buy}"; PORT="${PORT:-8088}"; SKIP_BUILD="${SKIP_BUILD:-0}"
 FAULT_SEND_TIMEOUT="${FAULT_SEND_TIMEOUT:-0}"; FAULT_LOST_COMMIT="${FAULT_LOST_COMMIT:-0}"; FAULT_CRASH="${FAULT_CRASH:-0}"
 case "$MODE" in tx-mq|plain-mq|sync) ;; *) echo "bad MODE=$MODE" >&2; exit 2;; esac
-command -v jmeter >/dev/null || { echo "jmeter not on PATH (brew install jmeter)" >&2; exit 2; }
+JMETER="${JMETER:-$(command -v jmeter || echo perf/.tools/apache-jmeter-5.6.3/bin/jmeter)}"
+[ -x "$JMETER" ] || { echo "jmeter not found: install it or unpack apache-jmeter-5.6.3 into perf/.tools/ (see perf/README.md)" >&2; exit 2; }
 (( USERS >= THREADS * LOOPS )) || echo "WARN: USERS < THREADS*LOOPS, some threads will stop early (no token left)" >&2
 
 RUN="perf/results/$(date +%Y%m%d-%H%M%S)-${SCENARIO}-${MODE}"
@@ -68,7 +69,7 @@ echo "collection id: $CID"
 
 # --- 3. JMeter --------------------------------------------------------------
 JMETER_START=$(date +%s)
-jmeter -n -t perf/buy.jmx -l "$RUN/results.jtl" -e -o "$RUN/dashboard" \
+"$JMETER" -n -t perf/buy.jmx -l "$RUN/results.jtl" -e -o "$RUN/dashboard" \
   -Jhost=127.0.0.1 -Jport="$PORT" -Jtokens="$TOKENS" -JcollectionId="$CID" \
   -Jthreads="$THREADS" -Jrampup="$RAMPUP" -Jloops="$LOOPS" -Jsync="$SYNC" \
   -Jsample_variables=biz -Jjmeter.save.saveservice.output_format=csv \

@@ -12,6 +12,7 @@ import org.springframework.stereotype.Service;
 public class CollectionAdminService {
     private final CollectionMapper mapper;
     private final RedisInventory inventory;
+    private final CollectionDetailCache detailCache;
 
     public long create(CollectionForm f) {
         if (f == null || f.name() == null || f.name().isBlank()) throw new BizException("名称不能为空");
@@ -33,7 +34,9 @@ public class CollectionAdminService {
         int n = mapper.update(null, new LambdaUpdateWrapper<Collection>()
                 .set(Collection::getState, "ON").eq(Collection::getId, id).eq(Collection::getState, "DRAFT"));
         if (n == 0) throw new BizException("藏品不存在或已预热");
-        inventory.preheat(mapper.selectById(id));
+        Collection c = mapper.selectById(id);
+        inventory.preheat(c);
+        detailCache.preload(c);
     }
 
     public void takeOff(long id) {
@@ -41,5 +44,6 @@ public class CollectionAdminService {
                 .set(Collection::getState, "OFF").eq(Collection::getId, id).eq(Collection::getState, "ON"));
         if (n == 0) throw new BizException("藏品不在售");
         inventory.setState(id, "OFF");
+        detailCache.evict(id);
     }
 }
