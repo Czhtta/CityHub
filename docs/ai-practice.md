@@ -24,3 +24,24 @@
 - AI 产出：差距分析 → 改造计划（P0/P1/不做）；`docs/spec.md` 把 v4 的设计改写成带"验收"小节的规格；`CLAUDE.md` 写入 5 条不变量和编码规则，给后续每个子代理当上下文。
 - 人的决定：批准计划；项目改名；业务背景去掉校园语境（因此登录用手机号验证码，不做学校邮箱）。
 - 关键点：把"不超卖、不少卖"写成可断言的不变量 I1～I5，后面所有测试和对账都对着它断言——这是让 AI 产出可验证的前提。
+
+### 阶段 1：任务拆分与并行
+- 主链路（Lua → 事务消息 → 落库 → 关单 → 支付）由主代理串行完成：环环相扣，一个人（一个上下文）写才能保证状态机前后一致。
+- 与主链路只通过明确接口交互的模块交给子代理，各自在隔离的 git worktree 里并行：
+  - 子代理 A：Dockerfile、双实例 + Nginx 的 compose、JMeter 计划、一键压测脚本、不变量检查脚本。
+  - 子代理 B：二级缓存 + Pub/Sub 失效、本地售罄标记、多维滑动窗口限流。
+  - 子代理 C（主链路完成后）：旁路验证 + 逐单对账。
+- 给子代理的 brief 都写明：只能改哪些包、要暴露的 API 签名、必须用真实中间件测试、提交但不推送、最后报告"哪些没验证"。
+
+### 阶段 2：测试先行 + 真实中间件
+- 先写 `BuyScriptTest`（Lua 语义、并发 400 抢 50），再写 Lua；随后的 `TradeFlowTest`、`OrderLifecycleTest`、`PlainMqFaultTest` 全部连真实 MySQL / Redis / RocketMQ，并以 spec 的不变量 I1～I4 作为统一断言（`IntegrationSupport.assertInvariants`）。
+- 故障注入是"问题发现 → 定位 → 解决"故事的证据：`PlainMqFaultTest` 用同一套注入，复现普通消息方案的两个问题（超时误回滚导致同一用户突破限购、Redis 与 DB 流水对不上；预扣后崩溃导致少卖），再证明事务消息方案在同样故障下不变量成立。
+
+### 关卡拦下的问题（AI 自己犯的错 / 环境坑）
+| 现象 | 谁发现的 | 处理 |
+|---|---|---|
+| JDK 24 下 Lombok 不生效，编译报找不到 getter | 编译关卡 | JDK 23+ 默认不再自动发现注解处理器，在 pom 里显式声明 `annotationProcessorPaths` |
+| 旧代码的 `target/` 残留 `VoucherMapper.xml`，测试上下文起不来 | 测试关卡 | `mvn clean`；之后统一用 clean 构建 |
+| 子代理的 worktree 是从 `main` 而不是工作分支拉出的，看不到 CLAUDE.md 和骨架 | 子代理自己发现 | 子代理在动手前 `reset --hard` 到工作分支；之后的 brief 第一步就是校验基线 |
+| 主代理提交时把子代理的 worktree 目录当成嵌入仓库提交了 | 主代理看 git 警告发现 | 取消跟踪并把 `.claude/` 加入 `.gitignore` |
+| Homebrew 安装 JMeter 在代理沙箱里失败（嵌套 sandbox-exec），子代理据此报告"JMeter 未安装" | 子代理如实报告"未验证项" | 改为下载 Apache 官方压缩包并校验 SHA-512 |
