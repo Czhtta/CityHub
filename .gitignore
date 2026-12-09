@@ -22,3 +22,4 @@ Thumbs.db
 # Claude Code 本地工作区
 .claude/
 perf/.tools/
+jmeter.log
