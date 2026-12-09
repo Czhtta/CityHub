@@ -76,11 +76,19 @@ echo "collection id: $CID"
 
 # --- 3. JMeter --------------------------------------------------------------
 JMETER_START=$(date +%s)
-"$JMETER" -n -t perf/buy.jmx -l "$RUN/results.jtl" -e -o "$RUN/dashboard" \
-  -Jhost=127.0.0.1 -Jport="$PORT" -Jtokens="$TOKENS" -JcollectionId="$CID" \
+# 默认在 compose 网络里的容器中跑 JMeter、直连 nginx：宿主机压测会先撞上 macOS 临时端口耗尽
+# 和 Docker Desktop 端口转发（BindException / 502），测到的是压测机而不是被测系统。JMETER_IN_DOCKER=0 回到宿主机。
+if [[ "${JMETER_IN_DOCKER:-1}" == 1 ]]; then
+  JM=(docker run --rm --name raredrop-jmeter --network raredrop_default -v "$PWD:$PWD" -w "$PWD" eclipse-temurin:17-jre
+      perf/.tools/apache-jmeter-5.6.3/bin/jmeter); JHOST=nginx; JPORT=8088
+else
+  JM=("$JMETER"); JHOST=127.0.0.1; JPORT="$PORT"
+fi
+"${JM[@]}" -n -t perf/buy.jmx -l "$RUN/results.jtl" -e -o "$RUN/dashboard" \
+  -Jhost="$JHOST" -Jport="$JPORT" -Jtokens="$TOKENS" -JcollectionId="$CID" \
   -Jthreads="$THREADS" -Jrampup="$RAMPUP" -Jloops="$LOOPS" -Jsync="$SYNC" \
   -Jsample_variables=biz -Jjmeter.save.saveservice.output_format=csv \
-  -Jjmeter.reportgenerator.overall_granularity=1000
+  -Jjmeter.reportgenerator.overall_granularity=1000 -Jhttpclient.reset_state_on_thread_group_iteration=false
 cp "$RUN/dashboard/statistics.json" "$RUN/statistics.json"
 
 # --- 4. 等订单链路稳定（trade_order 行数连续 5s 不变，最多 120s）-------------
@@ -88,7 +96,7 @@ SETTLE_START=$(date +%s); last=-1; stable=0
 for _ in $(seq 1 120); do
   n=$(docker exec raredrop-mysql-1 mysql -uroot -praredrop -N -B raredrop -e "SELECT COUNT(*) FROM trade_order WHERE collection_id=$CID" 2>/dev/null)
   if [[ "$n" == "$last" ]]; then stable=$((stable+1)); else stable=0; last=$n; fi
-  (( stable >= 5 )) && break
+  (( stable >= ${SETTLE_STABLE:-5} )) && break  # 故障场景等回查补单，用 SETTLE_STABLE=30
   sleep 1
 done
 SETTLE_SECS=$(( $(date +%s) - SETTLE_START ))
@@ -96,7 +104,7 @@ echo "orders settled at $last rows after ${SETTLE_SECS}s"
 
 # --- 5. invariants + summary ------------------------------------------------
 set +e
-perf/check_invariants.sh "$CID" | tee "$RUN/invariants.txt"
+MODE="$MODE" perf/check_invariants.sh "$CID" | tee "$RUN/invariants.txt"
 set -e
 grep '^INVARIANTS_JSON=' "$RUN/invariants.txt" | sed 's/^INVARIANTS_JSON=//' > "$RUN/invariants.json"
 

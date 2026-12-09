@@ -1,0 +1,9 @@
+== invariants for collection 1 ==
+DB orders (status:count/qty): WAIT_PAY:1000/1000
+DB flow: DECREASE=1000 INCREASE=0
+[PASS] I1 no-oversell: total_supply=1000 db_stock=0 valid_qty=1000 (stock+valid=1000)
+[PASS] I2 no-undersell (redis stock == db stock): redis_stock=0 db_stock=0
+[PASS] I3 flow parity (per order): redis_valid=1000 db_valid=1000 redis_only=0 db_only=0 redis_flow[DECREASE=1000 INCREASE=0 ROLLBACK=0]
+[PASS] I4 per-user limit: users_over_limit=0
+[PASS] I5 paid orders have DECREASE flow: paid_without_decrease=0 valid_without_decrease=0
+INVARIANTS_JSON={"collectionId": 1, "allPass": true, "checks": [{"id": "I1 no-oversell", "pass": true, "na": false, "detail": "total_supply=1000 db_stock=0 valid_qty=1000 (stock+valid=1000)"}, {"id": "I2 no-undersell (redis stock == db stock)", "pass": true, "na": false, "detail": "redis_stock=0 db_stock=0"}, {"id": "I3 flow parity (per order)", "pass": true, "na": false, "detail": "redis_valid=1000 db_valid=1000 redis_only=0 db_only=0 redis_flow[DECREASE=1000 INCREASE=0 ROLLBACK=0]"}, {"id": "I4 per-user limit", "pass": true, "na": false, "detail": "users_over_limit=0"}, {"id": "I5 paid orders have DECREASE flow", "pass": true, "na": false, "detail": "paid_without_decrease=0 valid_without_decrease=0"}], "totalSupply": 1000, "dbStock": 0, "redisStock": "0", "validQty": 1000, "ordersByStatus": "WAIT_PAY:1000/1000", "dbDecrease": 1000, "dbIncrease": 0, "redisFlow": {"DECREASE": 1000, "INCREASE": 0, "ROLLBACK": 0}, "redisOnly": 0, "dbOnly": 0, "usersOverLimit": 0, "ordersWithoutDecrease": 0}

@@ -44,17 +44,19 @@ rd_valid = rd["DECREASE"] - rd["INCREASE"]
 redis_only, db_only = sorted(rd_valid - db_valid), sorted(db_valid - rd_valid)
 
 res = []
-def check(name, ok, detail):
-    res.append({"id": name, "pass": bool(ok), "detail": detail})
+sync = __import__("os").environ.get("MODE") == "sync"  # sync 基线不经过 Redis 库存，I2/I3 不适用
+def check(name, ok, detail, na=False):
+    res.append({"id": name, "pass": True if na else bool(ok), "na": na, "detail": ("N/A (sync mode) " if na else "") + detail})
 
 found = total >= 0
 check("I1 no-oversell", found and dbstock >= 0 and dbstock + valid_qty == total,
       f"total_supply={total} db_stock={dbstock} valid_qty={valid_qty} (stock+valid={dbstock + valid_qty})")
+
 check("I2 no-undersell (redis stock == db stock)", rstock != "nil" and int(rstock) == dbstock,
-      f"redis_stock={rstock} db_stock={dbstock}")
+      f"redis_stock={rstock} db_stock={dbstock}", na=sync)
 check("I3 flow parity (per order)", not redis_only and not db_only,
       f"redis_valid={len(rd_valid)} db_valid={len(db_valid)} redis_only={len(redis_only)} db_only={len(db_only)}"
-      f" redis_flow[DECREASE={len(rd['DECREASE'])} INCREASE={len(rd['INCREASE'])} ROLLBACK={len(rd['ROLLBACK'])}]")
+      f" redis_flow[DECREASE={len(rd['DECREASE'])} INCREASE={len(rd['INCREASE'])} ROLLBACK={len(rd['ROLLBACK'])}]", na=sync)
 check("I4 per-user limit", over == 0, f"users_over_limit={over}")
 check("I5 paid orders have DECREASE flow", paid_noflow == 0, f"paid_without_decrease={paid_noflow} valid_without_decrease={noflow}")
 
@@ -62,7 +64,7 @@ print(f"== invariants for collection {cid} ==")
 print(f"DB orders (status:count/qty): {by_status or '-'}")
 print(f"DB flow: DECREASE={flow_dec} INCREASE={flow_inc}")
 for x in res:
-    print(f"[{'PASS' if x['pass'] else 'FAIL'}] {x['id']}: {x['detail']}")
+    print(f"[{'N/A' if x['na'] else 'PASS' if x['pass'] else 'FAIL'}] {x['id']}: {x['detail']}")
 if redis_only: print("redis-only ids (first 10):", redis_only[:10])
 if db_only: print("db-only ids (first 10):", db_only[:10])
 out = {"collectionId": int(cid), "allPass": all(x["pass"] for x in res), "checks": res,

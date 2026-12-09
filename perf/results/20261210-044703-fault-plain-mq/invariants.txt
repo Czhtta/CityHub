@@ -1,0 +1,11 @@
+== invariants for collection 1 ==
+DB orders (status:count/qty): WAIT_PAY:9908/9908
+DB flow: DECREASE=9908 INCREASE=0
+[PASS] I1 no-oversell: total_supply=10000 db_stock=92 valid_qty=9908 (stock+valid=10000)
+[FAIL] I2 no-undersell (redis stock == db stock): redis_stock=493 db_stock=92
+[FAIL] I3 flow parity (per order): redis_valid=9507 db_valid=9908 redis_only=92 db_only=493 redis_flow[DECREASE=9507 INCREASE=0 ROLLBACK=0]
+[PASS] I4 per-user limit: users_over_limit=0
+[PASS] I5 paid orders have DECREASE flow: paid_without_decrease=0 valid_without_decrease=0
+redis-only ids (first 10): ['669388129303872485', '669388129303872512', '669388129303872553', '669388129303872727', '669388129303872768', '669388129303872770', '669388129303872774', '669388129303872992', '669388133598840525', '669388133598840651']
+db-only ids (first 10): ['669388120713937387', '669388120713937392', '669388120713937469', '669388125008904769', '669388125008904770', '669388125008904793', '669388125008904802', '669388125008904840', '669388125008904855', '669388125008904887']
+INVARIANTS_JSON={"collectionId": 1, "allPass": false, "checks": [{"id": "I1 no-oversell", "pass": true, "na": false, "detail": "total_supply=10000 db_stock=92 valid_qty=9908 (stock+valid=10000)"}, {"id": "I2 no-undersell (redis stock == db stock)", "pass": false, "na": false, "detail": "redis_stock=493 db_stock=92"}, {"id": "I3 flow parity (per order)", "pass": false, "na": false, "detail": "redis_valid=9507 db_valid=9908 redis_only=92 db_only=493 redis_flow[DECREASE=9507 INCREASE=0 ROLLBACK=0]"}, {"id": "I4 per-user limit", "pass": true, "na": false, "detail": "users_over_limit=0"}, {"id": "I5 paid orders have DECREASE flow", "pass": true, "na": false, "detail": "paid_without_decrease=0 valid_without_decrease=0"}], "totalSupply": 10000, "dbStock": 92, "redisStock": "493", "validQty": 9908, "ordersByStatus": "WAIT_PAY:9908/9908", "dbDecrease": 9908, "dbIncrease": 0, "redisFlow": {"DECREASE": 9507, "INCREASE": 0, "ROLLBACK": 0}, "redisOnly": 92, "dbOnly": 493, "usersOverLimit": 0, "ordersWithoutDecrease": 0}

@@ -31,7 +31,7 @@ lines = [
     "## Environment (caliber)",
     f"- Machine: {sh('sysctl -n machdep.cpu.brand_string')}, {sh('sysctl -n hw.ncpu')} cores, {int(sh('sysctl -n hw.memsize') or 0) / 2**30:.0f} GB RAM",
     f"- Docker Desktop: {ncpu} CPUs / {int(mem) / 2**30:.1f} GB; app1/app2 limited to 2 CPU / 1.5 GB each; nginx -> app1, app2",
-    "- Load generator (JMeter), nginx, apps, MySQL, Redis and RocketMQ all run on the same host: numbers are relative, not production capacity.",
+    "- Load generator: JMeter 5.6.3 in a container on the compose network, hitting nginx directly (avoids macOS ephemeral-port exhaustion and Docker Desktop port forwarding). Everything shares one host: numbers are relative, not production capacity.",
     "- perf profile: rate limits raised (see application-perf.yaml)", "",
     "## Parameters",
     f"- mode={E('MODE')} users={E('USERS')} supply={E('SUPPLY')} limit_per_user={E('LIMIT')} collection_id={E('CID')}",
